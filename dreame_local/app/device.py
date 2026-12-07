@@ -34,20 +34,92 @@ WATER_NAMES = _rev(WATER)
 MODE_NAMES = _rev(MODE)
 
 
+def upload_candidates(data_dir: Path, uid: str, did: str) -> list[Path]:
+    """Moegliche Upload-Verzeichnisse genau dieses Geraets, bevorzugt zuerst.
+
+    * ``ali_dreame/<uid>/<did>``: normales Layout (UID bekannt).
+    * ``ali_dreame/<did>``: Layout ohne UID. Entsteht, wenn der Roboter
+      Upload-URLs anfordert, bevor die UID bekannt ist (aelterer Stand:
+      ``ali_dreame//<did>/<n>``).
+    * Bei leerer UID zusaetzlich ein *eindeutiges* ``ali_dreame/*/<did>``.
+
+    Nie ein Verzeichnis eines anderen Kontos oder Geraets waehlen, wenn die
+    UID bekannt ist oder mehrere Konten zur DID existieren.
+    """
+    base = data_dir / "uploads" / "ali_dreame"
+    uid, did = str(uid or ""), str(did)
+    candidates: list[Path] = []
+    if uid:
+        candidates.append(base / uid / did)
+    else:
+        accounts = [p for p in base.glob("*/*") if p.name == did and p.is_dir()]
+        if len(accounts) == 1:
+            candidates.append(accounts[0])
+    candidates.append(base / did)
+    return candidates
+
+
+def _map_stamp(root: Path) -> float:
+    """Neueste Aenderungszeit der Kartenlisten-Dateien (9, 9.frame) eines Verzeichnisses."""
+    newest = 0.0
+    for name in ("9", "9.frame"):
+        try:
+            newest = max(newest, (root / name).stat().st_mtime)
+        except OSError:
+            continue
+    return newest
+
+
 def upload_root(data_dir: Path, uid: str, did: str) -> Path:
     """Upload-Verzeichnis eines Geraets (ali_dreame/<uid>/<did>).
 
-    Nach einem Neustart ist die UID bis zum naechsten dev_start ggf. leer.
-    Dann nur ein eindeutiges Verzeichnis genau dieser DID verwenden; nie
-    anhand der Aktualitaet ein anderes Konto/Geraet waehlen.
+    Existieren mehrere Layouts desselben Geraets (mit und ohne UID), gewinnt
+    das mit der neuesten Karte; bei Gleichstand die Reihenfolge von
+    :func:`upload_candidates`.
     """
-    base = data_dir / "uploads" / "ali_dreame"
-    root = base / str(uid) / str(did)
-    if not uid:
-        candidates = [p for p in base.glob("*/*") if p.name == str(did) and p.is_dir()]
-        if len(candidates) == 1:
-            root = candidates[0]
-    return root
+    existing = [p for p in upload_candidates(data_dir, uid, did) if p.is_dir()]
+    if not existing:
+        return data_dir / "uploads" / "ali_dreame" / str(uid or "") / str(did)
+    return max(existing, key=_map_stamp)
+
+
+def resolve_upload_alias(data_dir: Path, uid: str, did: str, name: str) -> str:
+    """Dieselbe Indexdatei in einem anderen Layout desselben Geraets finden.
+
+    ``name`` ist ein angefragter Objektname (``ali_dreame/<uid>/<did>/<n>``,
+    ``ali_dreame//<did>/<n>`` oder ``ali_dreame/<did>/<n>``). Liefert den
+    Pfad relativ zu ``uploads`` oder ``""``. Fremde Konten werden nicht
+    beruecksichtigt.
+    """
+    parts = [p for p in str(name).split("/") if p]
+    if len(parts) < 3 or parts[0] != "ali_dreame" or parts[-2] != str(did):
+        return ""
+    if len(parts) == 4 and uid and parts[1] != str(uid):
+        return ""
+    uploads = data_dir / "uploads"
+    best: Path | None = None
+    for root in upload_candidates(data_dir, uid, did):
+        target = root / parts[-1]
+        try:
+            if target.is_file() and (best is None or target.stat().st_mtime > best.stat().st_mtime):
+                best = target
+        except OSError:
+            continue
+    return str(best.relative_to(uploads)) if best else ""
+
+
+IDENTITY_FILE = "device.json"
+
+
+def load_identity(data_dir: Path) -> dict[str, str]:
+    """Zuletzt gelernte Geraete-Identitaet (did/uid/model/region) aus /data."""
+    try:
+        data = json.loads((data_dir / IDENTITY_FILE).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: str(data[k]) for k in ("did", "uid", "model", "region") if data.get(k)}
 
 
 HA_STATE = {
@@ -166,7 +238,42 @@ class Device:
                     await self.poll_all()
             asyncio.create_task(_delayed_poll())
 
+    def save_identity(self) -> None:
+        """did/uid/model/region in /data/device.json merken (kein Eintrag in der Compose-Datei noetig)."""
+        if self.did in ("", "unknown"):
+            return
+        data = {"did": self.did, "uid": self.uid, "model": self.model, "region": self.region}
+        try:
+            if load_identity(self.data_dir) == {k: v for k, v in data.items() if v}:
+                return
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            (self.data_dir / IDENTITY_FILE).write_text(json.dumps(data))
+        except OSError as exc:
+            log.warning("Geraete-Identitaet nicht speicherbar: %s", exc)
+
+    def _learn_identity(self, topic: str) -> None:
+        """UID aus dem Topic des Roboters lernen (/query|status|recv/<did>/<uid>/<model>/<region>/).
+
+        Wichtig, weil der Roboter nach einem Neustart Upload-URLs anfordern
+        kann, bevor dev_start die UID geliefert hat. Eine bekannte UID wird nie
+        ueberschrieben.
+        """
+        parts = [p for p in topic.split("/") if p]
+        if len(parts) < 5 or parts[0] not in ("query", "status", "recv"):
+            return
+        did, uid = parts[1], parts[2]
+        if self.did not in ("", "unknown") and did != self.did:
+            return
+        if self.uid or not uid:
+            return
+        if self.did in ("", "unknown"):
+            self.did = did
+        self.uid = uid
+        log.info("UID aus Topic gelernt: %s (did=%s)", uid, did)
+        self.save_identity()
+
     async def on_message(self, topic: str, payload: bytes) -> None:
+        self._learn_identity(topic)
         if topic.startswith("/query/"):
             await self._handle_query(payload)
         elif topic.startswith("/status/"):
@@ -193,6 +300,7 @@ class Device:
             if p.get("did"):
                 self.did = str(p["did"])
             log.info("dev_start: ver=%s uid=%s model=%s domain=%s", p.get("ver"), p.get("uid"), p.get("model"), p.get("domain"))
+            self.save_identity()
             # Die Cloud antwortet mit einem leeren Ergebnis.
             try:
                 mid = json.loads(payload).get("id", 0)
@@ -313,8 +421,11 @@ class Device:
         if method == "_sync.gen_tmp_presigned_url" and isinstance(params, dict):
             idx = params.get("indexes") or []
             urls = []
+            if not self.uid:
+                log.warning("Presigned-URL angefragt, UID noch unbekannt – Uploads landen unter ali_dreame/<did>/")
             for i in idx:
-                name = f"ali_dreame/{self.uid}/{self.did}/{i}"
+                # Ohne UID kein leeres Segment ("ali_dreame//<did>/<n>") erzeugen.
+                name = "/".join(p for p in ("ali_dreame", str(self.uid), str(self.did), str(i)) if p)
                 urls.append(self._upload_entry(name, index=i))
             if not self.upload_base:
                 log.warning(
@@ -365,10 +476,12 @@ class Device:
 
     def _pack_name(self, suffix: str) -> str:
         now = time.localtime()
-        return (
-            f"ali_dreame/{now.tm_year}/{now.tm_mon:02d}/{now.tm_mday:02d}/{self.uid}/"
-            f"{self.did}_{now.tm_hour:02d}{now.tm_min:02d}{now.tm_sec:02d}.{suffix}"
+        folder = "/".join(
+            p for p in (
+                "ali_dreame", str(now.tm_year), f"{now.tm_mon:02d}", f"{now.tm_mday:02d}", str(self.uid)
+            ) if p
         )
+        return f"{folder}/{self.did}_{now.tm_hour:02d}{now.tm_min:02d}{now.tm_sec:02d}.{suffix}"
 
     # ----------------------------------------------------------------- commands
     async def send(self, method: str, params: Any, timeout: float = 8.0) -> Any:

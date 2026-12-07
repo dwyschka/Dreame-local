@@ -19,7 +19,7 @@ from urllib.parse import quote
 from aiohttp import web
 
 import events
-from device import Device
+from device import Device, resolve_upload_alias
 
 log = logging.getLogger("api")
 
@@ -158,9 +158,10 @@ class DreameApi:
         if name.startswith("iot/tmp/000000/"):
             name = name[len("iot/tmp/000000/"):]
         target = self.data_dir / "uploads" / name
-        if not target.exists():
-            target = self.data_dir / "uploads" / self._resolve(name)
-        if not target.exists():
+        if not target.is_file():
+            resolved = self._resolve(name)
+            target = self.data_dir / "uploads" / resolved if resolved else target
+        if not target.is_file():
             log.warning("GET /files/%s: nicht gefunden", name)
             raise web.HTTPNotFound()
         return web.FileResponse(target)
@@ -303,7 +304,7 @@ class DreameApi:
         (Map-List 9 bzw. 9.frame), nicht den kleinen P-Frame, und markieren
         sie als wiederhergestellte/aktuelle Karte.
         """
-        root = self.data_dir / "uploads" / f"ali_dreame/{self.dev.uid}/{self.dev.did}"
+        root = self.dev.upload_root()
         frame = root / "9.frame"
         try:
             if frame.is_file() and frame.stat().st_size > 1000:
@@ -415,6 +416,12 @@ class DreameApi:
             rel = str(newest.relative_to(root))
             log.info("Kein Dateiname angegeben, liefere %r", rel)
             return rel
+        # Dieselbe Indexdatei desselben Geraets in einem anderen Layout
+        # (z. B. UID-loser Upload) – nie eine beliebige andere Datei.
+        alias = resolve_upload_alias(self.data_dir, self.dev.uid, self.dev.did, name)
+        if alias:
+            log.info("Datei %r nicht gefunden, liefere %r", name, alias)
+            return alias
         # Keinen falschen Blob als Karte ausliefern (frueher wurde hier die
         # neueste Datei zurueckgegeben – das maskierte fehlende Uploads).
         log.warning("Datei %r fehlt, liefere nichts", name)

@@ -21,7 +21,7 @@ from aiohttp import web
 from api import DreameApi
 import events
 from broker import MqttBroker
-from device import Device
+from device import Device, load_identity
 from ha import HaBridge
 from web import Web
 
@@ -215,10 +215,16 @@ async def amain() -> int:
     cert = str(HERE / "certs" / "server_chain.pem")
     key = str(HERE / "certs" / "server.key")
 
-    did = str(opts.get("device_did") or "")
-    uid = str(opts.get("device_uid") or "")
-    model = str(opts.get("device_model") or "dreame.vacuum.r2469a")
-    region = str(opts.get("region") or "eu")
+    # Konfigurierte Werte haben Vorrang; sonst die zuletzt gelernte Identitaet
+    # aus /data/device.json. So muessen Konto-/Geraetedaten nicht in der
+    # Compose-Datei stehen und sind direkt nach dem Start bekannt.
+    ident = load_identity(data_dir)
+    did = str(opts.get("device_did") or ident.get("did") or "")
+    uid = str(opts.get("device_uid") or ident.get("uid") or "")
+    model = str(opts.get("device_model") or ident.get("model") or "dreame.vacuum.r2469a")
+    region = str(opts.get("region") or ident.get("region") or "eu")
+    if ident:
+        log.info("Gespeicherte Geraete-Identitaet geladen (did=%s, Modell=%s)", ident.get("did"), ident.get("model"))
     broker_port = int(opts.get("broker_port") or 19973)
     web_port = int(opts.get("web_port") or 8099)
     upload_port = int(opts.get("upload_port") or 8443)
@@ -336,6 +342,7 @@ async def amain() -> int:
             return
         device.did = client_id[len("device_"):] or device.did
         log.info("Roboter verbunden: did=%s", device.did)
+        device.save_identity()
         await device.set_online(True)
 
     async def on_disconnect(client_id: str, username: str | None) -> None:
