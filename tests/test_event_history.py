@@ -15,6 +15,11 @@ from api import DreameApi
 from device import Device
 
 
+# STATUS event (4.1) as sent by a Dreame X50 Ultra (r50485, FW 4.3.9_3603)
+# after a room clean; only the robot id in the file name was replaced.
+X50_CLEANING_DONE = '[{"piid":1,"value":18},{"piid":2,"value":0},{"piid":3,"value":1},{"piid":6,"value":0},{"piid":13,"value":0},{"piid":8,"value":1797029899},{"piid":9,"value":"ali_dreame/2026/12/11//100000001_235952.3603.bin"},{"piid":10,"value":"{\\"bm\\":0,\\"cleaningTime\\":0,\\"customeClean\\":0,\\"mooClean\\":2,\\"MaintenanceTaskType\\":0,\\"pet\\":0,\\"area_clean_detail\\":\\"[]\\",\\"cmc\\":2,\\"ismultiple\\":0,\\"ctyo\\":1,\\"multime\\":1797029988,\\"quickt\\":0}"}]'
+
+
 class FakeRequest:
     def __init__(self, body):
         self.body = body
@@ -56,6 +61,13 @@ class EventHistoryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([json.loads(i["value"]) for i in items], [second, first])
         self.assertTrue(all(i["siid"] == 4 and i["eiid"] == 1 and i["time"] for i in items))
+
+    async def test_real_x50_event_round_trips(self):
+        arguments = json.loads(X50_CLEANING_DONE)
+        await self.event(4, 1, arguments)
+        items = await self.history({"siid": "4", "eiid": "1", "from": 1796893541, "limit": 55})
+        self.assertEqual(len(items), 1)
+        self.assertEqual(json.loads(items[0]["value"]), arguments)
 
     async def test_limit_and_from_now(self):
         for n in range(3):
