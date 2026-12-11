@@ -11,6 +11,9 @@ from typing import Any, Awaitable, Callable
 
 import events
 
+EVENT_LOG_FILE = "event_log.json"
+EVENT_LOG_MAX = 500
+
 log = logging.getLogger("device")
 
 MAP = json.loads((Path(__file__).parent / "mapping.json").read_text())
@@ -131,6 +134,18 @@ class Device:
         self.last_seen = 0.0
         self.listeners: list[Callable[[], Awaitable[None]]] = []
         self.firmware_log: dict[str, Any] = {}
+        # Robot events (event_occured), served as cloud history
+        # (/iotstatus/history). The HACS integration builds its cleaning
+        # history from the STATUS event (siid 4, eiid 1).
+        self.event_log: list[dict[str, Any]] = []
+        try:
+            log_file = self.data_dir / EVENT_LOG_FILE
+            if log_file.is_file():
+                loaded = json.loads(log_file.read_text())
+                if isinstance(loaded, list):
+                    self.event_log = loaded[-EVENT_LOG_MAX:]
+        except (OSError, ValueError):
+            pass
 
     # ------------------------------------------------------------------ topics
     @property
@@ -230,10 +245,47 @@ class Device:
             self.map_info = params.get("map_info")
             changed = True
         elif method is not None and isinstance(params, dict):
+            if method == "event_occured":
+                self.record_event(params)
             self.extra[method] = params
             changed = True
         if changed:
             await self._notify()
+
+    def record_event(self, params: dict[str, Any]) -> None:
+        """Store a robot event like the cloud does, for /iotstatus/history."""
+        try:
+            entry = {
+                "siid": int(params["siid"]),
+                "eiid": int(params["eiid"]),
+                "time": int(time.time()),
+                "arguments": params.get("arguments") or [],
+            }
+        except (KeyError, TypeError, ValueError):
+            return
+        self.event_log.append(entry)
+        del self.event_log[:-EVENT_LOG_MAX]
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            (self.data_dir / EVENT_LOG_FILE).write_text(json.dumps(self.event_log))
+        except OSError as exc:
+            log.warning("Event-Log nicht gespeichert: %s", exc)
+
+    def event_history(self, siid: int, eiid: int, limit: int = 50) -> list[dict[str, Any]]:
+        """Events newest first, in the cloud's history list format."""
+        out = []
+        for entry in reversed(self.event_log):
+            if entry["siid"] != siid or entry["eiid"] != eiid:
+                continue
+            out.append({
+                "siid": siid,
+                "eiid": eiid,
+                "time": entry["time"],
+                "value": json.dumps(entry["arguments"], separators=(",", ":")),
+            })
+            if len(out) >= limit:
+                break
+        return out
 
     async def _handle_recv(self, payload: bytes) -> None:
         try:
