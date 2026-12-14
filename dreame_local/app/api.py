@@ -406,9 +406,27 @@ class DreameApi:
         return _ok({"list": []})
 
     async def history(self, request: web.Request) -> web.Response:
-        """Reinigungsverlauf – lokal (noch) nicht vorhanden, aber gueltige Antwort."""
-        log.info("history")
-        return _ok([])
+        """Cloud history: robot events (eiid) from the local event log.
+
+        The integration asks e.g. ``{siid: "4", eiid: "1", from, limit}`` and
+        reads ``data.list[].value`` (JSON list of ``{piid, value}``).
+        ``from`` is ignored: the integration sends "now" when it knows no
+        first cleaning date, so filtering on it could hide every entry.
+        Property history (piid) is not recorded locally; empty list.
+        """
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        log.info("history %s", {k: body.get(k) for k in ("siid", "eiid", "piid", "from", "limit")})
+        if body.get("eiid") is None:
+            return _ok({"list": []})
+        try:
+            siid, eiid = int(body["siid"]), int(body["eiid"])
+            limit = int(body.get("limit") or 50)
+        except (KeyError, TypeError, ValueError):
+            return _ok({"list": []})
+        return _ok({"list": self.dev.event_history(siid, eiid, limit)})
 
     def _resolve(self, name: str) -> str:
         """Existiert die Datei? Sonst die neueste hochgeladene Datei nehmen."""
