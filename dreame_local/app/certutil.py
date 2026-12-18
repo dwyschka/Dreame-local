@@ -114,6 +114,14 @@ def ensure_api_cert(data_dir: Path, region: str = "eu") -> tuple[str, str, str]:
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=3650))
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        # Die CA landet im certifi-Store von HA Core. Ohne Einschraenkung
+        # koennte ihr Schluessel Zertifikate fuer beliebige Hosts ausstellen.
+        .add_extension(
+            x509.NameConstraints(
+                permitted_subtrees=[x509.DNSName("iot.dreame.tech")], excluded_subtrees=None
+            ),
+            critical=True,
+        )
         .add_extension(ca_ski, critical=False)
         .add_extension(
             x509.KeyUsage(

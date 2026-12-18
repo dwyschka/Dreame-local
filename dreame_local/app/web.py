@@ -16,6 +16,8 @@ from aiohttp import web
 
 import events
 from device import Device, MODE, SUCTION, WATER, upload_root
+from maps import load_map_list
+from paths import safe_path
 
 log = logging.getLogger("web")
 
@@ -166,6 +168,7 @@ small{opacity:.7}
     <svg id="overlay" preserveAspectRatio="none"></svg>
   </div>
   <div class="panel">
+    <div class="card" id="floorcard" hidden><div class="k">Etage</div><select id="floor" style="font:inherit;padding:6px;width:100%"></select></div>
     <div class="card"><div class="k">Status</div><div id="status">lade …</div></div>
     <div class="card"><div class="k">Räume</div><div id="roomlist"></div></div>
     <div class="card">
@@ -201,7 +204,7 @@ small{opacity:.7}
 </div>
 <script>
 const palette=['#4c78a8','#f58518','#54a24b','#b279a2','#72b7b2','#e45756','#9d755d','#bab0ac'];
-let data=null, selected=new Set(), splitMode=false, splitPts=[];
+let data=null, floor='', selected=new Set(), splitMode=false, splitPts=[];
 let zones={line:[],rect:[],mop:[]}, cleanZones=[], zoneMode=null, zonePts=[], zoneExtra={};
 const ZONE_NAMES={nogo:'Sperrzone',nomop:'Wisch-Verbot',wall:'Virtuelle Wand',clean:'Reinigungszone'};
 const $=id=>document.getElementById(id);
@@ -214,7 +217,10 @@ function toMap(px,py){return [Math.round(data.origin[0]+px*data.grid),Math.round
 
 async function load(force){
   try{
-    data=await j('api/rooms?t='+Date.now());
+    const wanted=floor;
+    const fresh=await j('api/rooms?t='+Date.now()+(wanted?'&map='+wanted:''));
+    if(wanted!==floor) return;
+    data=fresh;
     if(!data.ok){statusEl.textContent=data.error||'Keine Kartendaten';return}
     if(force){
       const z=data.zones||{};
@@ -226,10 +232,13 @@ async function load(force){
       zoneExtra={nocpt:z.nocpt||[],addcpt:z.addcpt||[]};
       cleanZones=[];
     }
+    const floors=data.floors||[];
+    $('floorcard').hidden=floors.length<2;
+    $('floor').replaceChildren(...floors.map(f=>new Option((f.name||('Karte '+f.map_id))+(f.active?' (aktiv)':''),f.map_id,false,f.map_id===data.map_id)));
     $('mapid').textContent='Map '+data.map_id+' · '+data.width+'×'+data.height;
-    img.src='api/map.png?t='+Date.now();
+    img.src='api/map.png?t='+Date.now()+(wanted?'&map='+wanted:'');
     overlay.setAttribute('viewBox',`0 0 ${data.width} ${data.height}`);
-    statusEl.textContent=(data.rooms||[]).length+' Räume geladen';
+    statusEl.textContent=(data.rooms||[]).length+' Räume geladen'+(data.active?'':' – nur Ansicht, Roboter ist auf einer anderen Etage');
     render();
   }catch(e){statusEl.textContent='Fehler: '+e.message}
 }
@@ -322,6 +331,9 @@ function render(){
   $('split').disabled=selected.size!==1;
   $('clean').disabled=selected.size===0;
   $('zoneClean').disabled=cleanZones.length===0;
+  for(const id of ['zoneSave','zoneClear','backup']) $(id).disabled=!data.active;
+  document.querySelectorAll('button[data-zone]').forEach(b=>b.disabled=!data.active);
+  if(!data.active) for(const id of ['rename','merge','split','clean','zoneClean']) $(id).disabled=true;
   $('split').textContent=splitMode?'Teilen abbrechen':'Teilen';
   document.querySelectorAll('button[data-zone]').forEach(b=>b.classList.toggle('active',b.dataset.zone===zoneMode));
   hint.textContent=splitMode?'Zwei Punkte auf der Karte anklicken, um den Raum zu teilen.':'Räume anklicken, um sie auszuwählen.';
@@ -366,7 +378,7 @@ overlay.addEventListener('click',ev=>{
 async function post(body){
   statusEl.textContent='Sende …';
   try{
-    const r=await j('api/rooms/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const r=await j('api/rooms/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({map_id:data&&data.map_id,...body})});
     statusEl.textContent=r.ok?'Befehl gesendet – Karte wird aktualisiert …':('Fehler: '+(r.error||'unbekannt'));
     setTimeout(load,2500);
   }catch(e){statusEl.textContent='Fehler: '+e.message}
@@ -414,6 +426,7 @@ $('fastmap').onclick=()=>{
   if(confirm('Schnellkartierung starten?')) post({action:'fast_map'});
 };
 $('reload').onclick=()=>load(true);
+$('floor').onchange=()=>{floor=$('floor').value;selected.clear();splitMode=false;splitPts=[];zoneMode=null;zonePts=[];load(true);};
 load(true); setInterval(()=>load(false),5000);
 </script></body></html>"""
 
@@ -533,8 +546,8 @@ class Web:
         """Prueft den zuletzt hochgeladenen Kartenblob (Format/Header)."""
         root = self.data_dir / "uploads"
         name = request.query.get("name") or f"ali_dreame/{self.dev.uid}/{self.dev.did}/9"
-        target = root / name
-        if not target.is_file():
+        target = safe_path(root, name)
+        if target is None or not target.is_file():
             candidates = (
                 [p for p in root.rglob("*") if p.is_file() and not p.name.startswith("__")]
                 if root.exists()
@@ -642,15 +655,30 @@ class Web:
             return None
         return raw, width, height, info
 
-    def _load_map(self):
+    def _floors(self) -> list[dict[str, Any]]:
         root = upload_root(self.data_dir, self.dev.uid, self.dev.did)
+        return load_map_list(root / "9")
+
+    def _load_map(self, map_id: int | None = None):
+        """Aktive Karte laden, oder mit ``map_id`` genau diese Etage."""
+        root = upload_root(self.data_dir, self.dev.uid, self.dev.did)
+        floors = load_map_list(root / "9")
+        if map_id is not None:
+            floor = next((f for f in floors if f["map_id"] == map_id), None)
+        else:
+            floor = next((f for f in floors if f["active"]), None)
         best = None
         for name in ("9", "9.frame"):
             path = root / name
             try:
                 if not path.is_file():
                     continue
-                decoded = self._decode_map_text(path.read_text(errors="replace"))
+                if name == "9" and floor:
+                    decoded = self._decode_map_text(floor["blob"])
+                elif map_id is None:
+                    decoded = self._decode_map_text(path.read_text(errors="replace"))
+                else:
+                    decoded = None
                 if not decoded:
                     continue
                 raw, width, height, info = decoded
@@ -668,7 +696,7 @@ class Web:
                     best = item
             except Exception:
                 continue
-        if best is None:
+        if best is None and map_id is None:
             live = self.dev.props.get("6.1")
             if isinstance(live, str) and live:
                 decoded = self._decode_map_text(live)
@@ -784,14 +812,23 @@ class Web:
     async def rooms_page(self, request: web.Request) -> web.Response:
         return web.Response(text=ROOMS_PAGE, content_type="text/html")
 
+    @staticmethod
+    def _requested_map(request: web.Request) -> int | None:
+        value = request.query.get("map", "")
+        return int(value) if value.isascii() and value.isdigit() else None
+
     async def rooms_data(self, request: web.Request) -> web.Response:
-        m = self._load_map()
+        requested = self._requested_map(request)
+        m = self._load_map(requested)
         if not m:
             return web.json_response({"ok": False, "error": "keine Kartendaten gefunden"})
+        floors = [{k: f[k] for k in ("map_id", "name", "active")} for f in self._floors()]
+        # Roboter, Spur und Aktionen gehoeren immer zur aktiven Etage.
+        active = requested is None or any(f["active"] and f["map_id"] == requested for f in floors)
         origin_x, origin_y = m["origin"][0], m["origin"][1]
         grid = m["grid"] or 50
         robot = None
-        live = self.dev.props.get("6.1")
+        live = self.dev.props.get("6.1") if active else None
         if isinstance(live, str) and live:
             decoded = self._decode_map_text(live)
             if decoded:
@@ -806,7 +843,7 @@ class Web:
                         "py": m["height"] - 1 - (y - origin_y) / grid,
                     }
         path = []
-        raw_path = getattr(self.dev, "map_path", "")
+        raw_path = getattr(self.dev, "map_path", "") if active else ""
         if isinstance(raw_path, str) and raw_path:
             current = (0, 0)
             for match in re.finditer(r"([MWSLl])(-?\d+),(-?\d+)", raw_path):
@@ -826,6 +863,8 @@ class Web:
         return web.json_response({
             "ok": True,
             "map_id": m["map_id"],
+            "active": active,
+            "floors": floors,
             "width": m["width"],
             "height": m["height"],
             "origin": m["origin"],
@@ -839,7 +878,7 @@ class Web:
         })
 
     async def map_png(self, request: web.Request) -> web.Response:
-        m = self._load_map()
+        m = self._load_map(self._requested_map(request))
         if not m:
             raise web.HTTPNotFound()
         return web.Response(body=self._map_png(m), content_type="image/png")
@@ -863,6 +902,9 @@ class Web:
             if not m:
                 return web.json_response({"ok": False, "error": "keine Karte geladen"})
             map_id = int(body.get("map_id") or m["map_id"])
+            if map_id != m["map_id"]:
+                # Raum-IDs und Koordinaten gelten nur auf ihrer Etage.
+                raise ValueError("Diese Etage ist gerade nicht aktiv")
 
             if action == "clean":
                 ids = [int(v) for v in (body.get("ids") or [])]
@@ -1008,7 +1050,9 @@ class Web:
 
     async def upload(self, request: web.Request) -> web.Response:
         name = request.match_info["name"].replace("..", "_")
-        target = self.data_dir / "uploads" / name
+        target = safe_path(self.data_dir / "uploads", name)
+        if target is None:
+            raise web.HTTPBadRequest(text="Ungueltiger Dateiname")
         target.parent.mkdir(parents=True, exist_ok=True)
         size = 0
         with target.open("wb") as f:
