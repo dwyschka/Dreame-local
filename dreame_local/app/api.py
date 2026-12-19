@@ -335,7 +335,7 @@ class DreameApi:
         (Map-List 9 bzw. 9.frame), nicht den kleinen P-Frame, und markieren
         sie als wiederhergestellte/aktuelle Karte.
         """
-        root = self.data_dir / "uploads" / f"ali_dreame/{self.dev.uid}/{self.dev.did}"
+        root = self.dev.upload_root()
         # Die echte Live-Karte des Roboters hat immer Vorrang.
         live = live_map(root)
         if live:
@@ -448,7 +448,16 @@ class DreameApi:
         liefern wir eine leere Liste, sonst fragt die Integration die Datei
         endlos alle paar Sekunden an.
         """
-        return name == f"ali_dreame/{self.dev.uid}/{self.dev.did}/8"
+        # Die UID kann nach einem Neustart bis zum dev_start leer sein; dann
+        # genuegt die DID (die UID im Namen stammt vom Roboter selbst).
+        parts = name.split("/")
+        return (
+            len(parts) == 4
+            and parts[0] == "ali_dreame"
+            and parts[2] == self.dev.did
+            and parts[3] == "8"
+            and (not self.dev.uid or parts[1] == self.dev.uid)
+        )
 
     def _resolve(self, name: str) -> str:
         """Existiert die Datei? Sonst die neueste hochgeladene Datei nehmen."""

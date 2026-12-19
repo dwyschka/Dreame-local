@@ -289,13 +289,16 @@ class Device:
         """Events newest first, in the cloud's history list format."""
         out = []
         for entry in reversed(self.event_log):
-            if entry["siid"] != siid or entry["eiid"] != eiid:
+            # Eintraege aus einer beschaedigten event_log.json ueberspringen.
+            if not isinstance(entry, dict) or "time" not in entry:
+                continue
+            if entry.get("siid") != siid or entry.get("eiid") != eiid:
                 continue
             out.append({
                 "siid": siid,
                 "eiid": eiid,
                 "time": entry["time"],
-                "value": json.dumps(entry["arguments"], separators=(",", ":")),
+                "value": json.dumps(entry.get("arguments") or [], separators=(",", ":")),
             })
             if len(out) >= limit:
                 break

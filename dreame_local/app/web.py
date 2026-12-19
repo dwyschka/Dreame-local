@@ -545,7 +545,9 @@ class Web:
     async def mapcheck(self, request: web.Request) -> web.Response:
         """Prueft den zuletzt hochgeladenen Kartenblob (Format/Header)."""
         root = self.data_dir / "uploads"
-        name = request.query.get("name") or f"ali_dreame/{self.dev.uid}/{self.dev.did}/9"
+        name = request.query.get("name") or str(
+            (upload_root(self.data_dir, self.dev.uid, self.dev.did) / "9").relative_to(root)
+        )
         target = safe_path(root, name)
         if target is None or not target.is_file():
             candidates = (
