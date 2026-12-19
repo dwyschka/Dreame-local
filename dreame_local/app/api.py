@@ -20,11 +20,15 @@ from aiohttp import web
 
 import events
 from device import Device
+from maps import active_map, live_map
+from paths import safe_path
 
 log = logging.getLogger("api")
 
 TOKEN = "local-access-token"
 REFRESH = "local-refresh-token"
+
+API_LOG_MAX = 2 * 1024 * 1024  # api.log wird darueber nach api.log.1 rotiert
 
 
 def _ok(data: Any = None) -> web.Response:
@@ -32,6 +36,15 @@ def _ok(data: Any = None) -> web.Response:
     if data is not None:
         body["data"] = data
     return web.json_response(body)
+
+
+def _rotate(path: str, limit: int) -> None:
+    """Haelt das Diagnose-Log klein: hoechstens zwei Dateien a ``limit``."""
+    try:
+        if os.path.getsize(path) >= limit:
+            os.replace(path, path + ".1")
+    except FileNotFoundError:
+        pass
 
 
 def _is_targeted_clean(method: Any, params: Any) -> bool:
@@ -54,10 +67,13 @@ async def api_log_middleware(request: web.Request, handler):
         body = await request.text()
     except Exception:
         pass
+    if "/oauth/" in request.path:
+        body = "<Zugangsdaten entfernt>"
     response = await handler(request)
     try:
         events.add("api", path=request.path, status=response.status)
         logfile = request.app["logfile"]
+        _rotate(logfile, API_LOG_MAX)
         with open(logfile, "a") as f:
             f.write(
                 json.dumps(
@@ -171,10 +187,10 @@ class DreameApi:
         name = name.split("&current=")[0]
         if name.startswith("iot/tmp/000000/"):
             name = name[len("iot/tmp/000000/"):]
-        target = self.data_dir / "uploads" / name
-        if not target.exists():
-            target = self.data_dir / "uploads" / self._resolve(name)
-        if not target.exists():
+        target = safe_path(self.data_dir / "uploads", name)
+        if target is None or not target.is_file():
+            if self._is_recovery_list(name):
+                return web.Response(body=b"[]", content_type="application/json")
             log.warning("GET /files/%s: nicht gefunden", name)
             raise web.HTTPNotFound()
         return web.FileResponse(target)
@@ -284,16 +300,18 @@ class DreameApi:
             # Integration: Der saved_map_status==2-Zweig verwirft die
             # Segment-IDs. Der frame_map-Zweig (fsm=1) behaelt sie. Dafuer
             # muessen die Rohpixel auf die frame_map-Kodierung umgestellt
-            # werden: Raumpixel = segment_id << 2, Wand = 255, Boden = 248,
-            # Unbekannt = 244.
+            # werden: Raumpixel = segment_id << 2, Wand = 252, Boden = 248,
+            # Unbekannt = 244. Die gespeicherte Karte kodiert Raeume in Bit
+            # 0-5 und Teppich in Bit 6; frame_map markiert Teppich mit 0b11.
+            # Segment 61-63 ist in frame_map fuer Unbekannt/Boden/Wand belegt.
             info["fsm"] = 1
             if len(raw) >= image_end:
                 data = bytearray(raw[27:image_end])
                 for i, value in enumerate(data):
-                    if 1 <= value <= 6:
-                        data[i] = (value << 2) & 0xFF
-                    elif value == 0:
-                        data[i] = 0
+                    segment = value & 0x3F
+                    if value < 0x80 and segment <= 60:
+                        carpet = 3 if segment and value & 0x40 else 0
+                        data[i] = (segment << 2) | carpet
                     elif value in (249, 250, 251, 254):
                         data[i] = 248  # FLOOR (62)
                     elif value == 252:
@@ -318,23 +336,18 @@ class DreameApi:
         sie als wiederhergestellte/aktuelle Karte.
         """
         root = self.data_dir / "uploads" / f"ali_dreame/{self.dev.uid}/{self.dev.did}"
+        # Die echte Live-Karte des Roboters hat immer Vorrang.
+        live = live_map(root)
+        if live:
+            return live
         frame = root / "9.frame"
         try:
             if frame.is_file() and frame.stat().st_size > 1000:
                 return self._as_current_map(frame.read_text().strip())
         except OSError:
             pass
-        list_file = root / "9"
-        try:
-            if list_file.is_file():
-                data = json.loads(list_file.read_text())
-                for entry in data.get("mapstr") or []:
-                    blob = entry.get("map")
-                    if isinstance(blob, str) and len(blob) > 1000:
-                        return self._as_current_map(blob)
-        except Exception:
-            pass
-        return ""
+        current = active_map(root / "9")
+        return self._as_current_map(current["blob"]) if current else ""
 
     async def props(self, request: web.Request) -> web.Response:
         body = await request.json()
@@ -428,11 +441,22 @@ class DreameApi:
             return _ok({"list": []})
         return _ok({"list": self.dev.event_history(siid, eiid, limit)})
 
+    def _is_recovery_list(self, name: str) -> bool:
+        """Liste der Karten-Sicherungen (Objekt 8 des Roboters).
+
+        Der Roboter laedt sie erst nach einer Sicherung hoch. Bis dahin
+        liefern wir eine leere Liste, sonst fragt die Integration die Datei
+        endlos alle paar Sekunden an.
+        """
+        return name == f"ali_dreame/{self.dev.uid}/{self.dev.did}/8"
+
     def _resolve(self, name: str) -> str:
         """Existiert die Datei? Sonst die neueste hochgeladene Datei nehmen."""
         root = self.data_dir / "uploads"
-        target = root / name
-        if name and target.is_file():
+        target = safe_path(root, name)
+        if target is not None and target.is_file():
+            return name
+        if self._is_recovery_list(name):
             return name
         candidates = (
             [p for p in root.rglob("*") if p.is_file() and not p.name.startswith("__")]
@@ -492,9 +516,10 @@ class DreameApi:
         except Exception:
             info = {}
         name = str(info.get("filename") or "").lstrip("/")
-        target = self.data_dir / "uploads" / name
-        log.info("getDeiviceFile %s (%s)", name, "ok" if target.exists() else "fehlt")
-        if not target.exists():
+        target = safe_path(self.data_dir / "uploads", name)
+        found = target is not None and target.is_file()
+        log.info("getDeiviceFile %s (%s)", name, "ok" if found else "fehlt")
+        if not found:
             return web.Response(status=404)
         return web.Response(body=target.read_bytes(), content_type="application/octet-stream")
 
@@ -530,6 +555,7 @@ class DreameApi:
                 and str(params.get("siid")) == "6"
                 and str(params.get("aiid")) == "1"
                 and isinstance(result, dict)
+                and not self._has_map_reference(result)
             ):
                 blob = self._live_map_blob()
                 if blob:
@@ -548,6 +574,31 @@ class DreameApi:
         except Exception as exc:
             log.warning("sendCommand %s fehlgeschlagen: %s", method, exc)
             return web.json_response({"code": -1, "success": False, "msg": str(exc)})
+
+    def _has_map_reference(self, result: dict[str, Any]) -> bool:
+        """Nennt der Roboter in seiner Antwort selbst eine Karte?
+
+        piid 1 = Karte direkt, 3 = Dateiname, 13 = "0,<Karte>" bzw.
+        "1,<Dateiname>[,<Schluessel>]" (waehrend der Fahrt).
+        """
+        root = self.data_dir / "uploads"
+
+        def exists(name: str) -> bool:
+            target = safe_path(root, name.lstrip("/"))
+            return target is not None and target.is_file()
+
+        for item in result.get("out") or []:
+            value = item.get("value") if isinstance(item, dict) else None
+            if not isinstance(value, str) or not value:
+                continue
+            piid = item.get("piid")
+            if piid == 1 or (piid == 3 and exists(value.split(",")[0])):
+                return True
+            if piid == 13:
+                kind, _, rest = value.partition(",")
+                if rest and (kind == "0" or exists(rest.split(",")[0])):
+                    return True
+        return False
 
     def _complete_properties(self, result: Any, requested: Any) -> Any:
         """Fehlende Properties aus dem Cache ergaenzen.

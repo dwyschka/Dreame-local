@@ -128,6 +128,15 @@ class Device:
             pass
         self.online = False
         self.ver: str | None = None
+        # Der Roboter meldet seine Firmware nur beim Booten (dev_start). Nach
+        # einem Neustart des Servers bliebe sie sonst unbekannt, und die
+        # Integration schaltet Funktionen anhand der Version frei.
+        try:
+            ver_file = self.data_dir / "firmware.txt"
+            if ver_file.is_file():
+                self.ver = ver_file.read_text().strip() or None
+        except (OSError, ValueError):
+            pass
         self._mid = int(time.time()) % 100000
         self._id = 1000
         self._pending: dict[int, asyncio.Future] = {}
@@ -200,7 +209,12 @@ class Device:
             return
         if data.get("method") == "dev_start":
             p = data.get("params", {})
-            self.ver = p.get("ver") or self.ver
+            if p.get("ver"):
+                self.ver = str(p["ver"])
+                try:
+                    (self.data_dir / "firmware.txt").write_text(self.ver)
+                except OSError as exc:
+                    log.warning("Firmware-Version nicht gespeichert: %s", exc)
             if p.get("uid"):
                 self.uid = str(p["uid"])
             if p.get("model"):

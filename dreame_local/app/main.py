@@ -26,11 +26,12 @@ import events
 from broker import MqttBroker
 from device import Device
 from ha import HaBridge
+from maps import active_map, decode_frame, frame_map_id, live_map
 from web import Web
 
 HERE = Path(__file__).resolve().parent
 OPTIONS = Path(os.environ.get("OPTIONS_FILE", "/data/options.json"))
-VERSION = "0.9.7"
+VERSION = "0.9.11"
 
 
 def load_options() -> dict:
@@ -335,35 +336,19 @@ async def amain() -> int:
     # bleiben die des Live-Frames.
     def _saved_map_id() -> int:
         root = device.upload_root()
+        # Mit echter Live-Karte passen ihre ID und die der P-Frames schon
+        # zusammen: 0 = nichts umschreiben.
+        if live_map(root):
+            return 0
         try:
-            frame = (root / "9.frame").read_text().strip()
-            text = frame.replace("_", "/").replace("-", "+")
-            raw = zlib.decompress(base64.b64decode(text + "=" * (-len(text) % 4)))
-            return int.from_bytes(raw[0:2], "little")
-        except Exception:
+            return frame_map_id(decode_frame((root / "9.frame").read_text()))
+        except (OSError, ValueError):
             pass
-        try:
-            info = json.loads((root / "9").read_text())
-            for entry in info.get("mapstr") or []:
-                blob = entry.get("map") or ""
-                text = blob.replace("_", "/").replace("-", "+")
-                raw = zlib.decompress(base64.b64decode(text + "=" * (-len(text) % 4)))
-                return int.from_bytes(raw[0:2], "little")
-        except Exception:
-            pass
-        return 0
-
-    # Erst bei Bedarf ermitteln: DID/UID stehen oft erst nach CONNECT bzw.
-    # dev_start fest. Gefundene ID merken, sonst beim naechsten Frame erneut.
-    saved_map_id = _saved_map_id()
+        current = active_map(root / "9")
+        return current["map_id"] if current else 0
 
     def map_transform(topic: str, payload: bytes) -> bytes:
-        nonlocal saved_map_id
         if "/status/" not in topic:
-            return payload
-        if not saved_map_id:
-            saved_map_id = _saved_map_id()
-        if not saved_map_id:
             return payload
         try:
             msg = json.loads(payload)
@@ -371,6 +356,10 @@ async def amain() -> int:
             if data.get("method") != "properties_changed":
                 return payload
             changed = False
+            # Bei jedem Frame neu: die aktive Etage kann sich aendern.
+            saved_map_id = _saved_map_id()
+            if not saved_map_id:
+                return payload
             for param in data.get("params") or []:
                 if param.get("siid") != 6 or param.get("piid") != 1:
                     continue
