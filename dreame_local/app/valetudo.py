@@ -20,6 +20,7 @@ import paho.mqtt.client as mqtt
 
 import events
 from device import Device, HA_STATE, STATE_NAMES
+from maps import HEADER, decode_frame
 from valetudo_map import MapGeometry, build_valetudo_map, load_active_map_with_saved
 
 log = logging.getLogger("valetudo")
@@ -107,9 +108,32 @@ def valetudo_status_flag(state_name: str, task_status: Any, cleaning_paused: Any
         return "mapping"
     if cleaning_paused in (1, True):
         return "resumable"
-    if state_name in _RESUMABLE_STATES and task_status not in (None, 0, False):
+    if (
+        (state_name in _RESUMABLE_STATES or valetudo_status(state_name) == "docked")
+        and task_status not in (None, 0, False)
+    ):
         return "resumable"
     return "none"
+
+
+def valetudo_error_text(
+    error_name: str | None,
+    *,
+    state_name: str = "UNKNOWN",
+    has_wash_base: bool = False,
+    charging: bool = False,
+) -> str:
+    if not error_name or error_name == "NO_ERROR":
+        return "No error"
+    # Auf Stationen mit Moppwaschfunktion meldet die Firmware beim Trocknen
+    # gelegentlich noch den alten Hinweis REMOVE_MOP (68) – kein echter Fehler.
+    if error_name == "REMOVE_MOP" and (
+        has_wash_base or state_name in ("DRYING", "WASHING", "CLEAN_ADD_WATER")
+    ):
+        return "No error"
+    if error_name == "BATTERY_LOW" and charging:
+        return "No error"
+    return error_name.lower()
 
 
 def valetudo_dock_status(state_name: str, wash_base_status: Any, error_name: str | None) -> str:
@@ -172,6 +196,10 @@ class ValetudoBridge:
         self._map_timer: asyncio.TimerHandle | None = None
         self._last_segments: dict[str, str] | None = None
         self._geometry: MapGeometry | None = None
+        self._live_path: str = ""
+        self._last_live_blob: str = ""
+        self._last_base_tr: str = ""
+        self._last_status: str = ""
 
     # ------------------------------------------------------------------ setup
     def start(self) -> None:
@@ -274,6 +302,8 @@ class ValetudoBridge:
                 "LOCATE": "LOCATE",
             }
             if op in action_map:
+                if op == "START":
+                    self._live_path = ""
                 self._schedule(self.dev.action(action_map[op]))
                 return True
             return False
@@ -390,6 +420,7 @@ class ValetudoBridge:
                 {"piid": 10, "value": json.dumps({"selects": selects}, separators=(",", ":"))},
             ],
         }
+        self._live_path = ""
         self.dev.clear_map_path()
         await self.dev.ensure_saved_map()
         res = await self.dev.send("action", params, timeout=20)
@@ -435,6 +466,7 @@ class ValetudoBridge:
                 {"piid": 10, "value": json.dumps({"areas": areas}, separators=(",", ":"))},
             ],
         }
+        self._live_path = ""
         self.dev.clear_map_path()
         await self.dev.ensure_saved_map()
         res = await self.dev.send("action", params, timeout=20)
@@ -654,6 +686,30 @@ class ValetudoBridge:
         dock_status = valetudo_dock_status(state_name, self.dev.get("SELF_WASH_BASE_STATUS"), error_name)
         battery = self.dev.get("BATTERY_LEVEL")
         battery_status = valetudo_battery_status(state_name, self.dev.get("CHARGING_STATUS"), battery)
+        has_wash_base = (
+            self.dev.get("SELF_WASH_BASE_STATUS") is not None
+            or self.dev.get("DRYING_TIME") is not None
+            or self.dev.get("MOP_IN_STATION") is not None
+        )
+        error_text = valetudo_error_text(
+            error_name,
+            state_name=state_name,
+            has_wash_base=has_wash_base,
+            charging=battery_status in ("charging", "charged"),
+        )
+        # Neuer Lauf (von docked/idle nach cleaning mit frischer Flaeche): Live-Spur leeren.
+        cleaned_area = self.dev.get("CLEANED_AREA")
+        cleaning_time = self.dev.get("CLEANING_TIME")
+        if (
+            status == "cleaning"
+            and self._last_status in ("docked", "idle", "")
+            and (cleaned_area in (None, 0) or cleaning_time in (None, 0, 1))
+        ):
+            self._live_path = ""
+        self._last_status = status
+
+        self._absorb_live_path()
+
         fan = DREAME_TO_VALETUDO_FAN.get(self.dev.get("SUCTION_LEVEL"))
         water = DREAME_TO_VALETUDO_WATER.get(self.dev.get("WATER_VOLUME"))
         mode = DREAME_TO_VALETUDO_MODE.get(self.dev.get("CLEANING_MODE"))
@@ -661,11 +717,7 @@ class ValetudoBridge:
         c.publish(f"{self.base}/$state", "ready" if self.dev.online else "lost", retain=True)
         c.publish(f"{self.base}/StatusStateAttribute/status", status, retain=True)
         c.publish(f"{self.base}/StatusStateAttribute/flag", flag, retain=True)
-        c.publish(
-            f"{self.base}/StatusStateAttribute/error",
-            "No error" if not error_name or error_name == "NO_ERROR" else error_name.lower(),
-            retain=True,
-        )
+        c.publish(f"{self.base}/StatusStateAttribute/error", error_text, retain=True)
         c.publish(f"{self.base}/DockStatusStateAttribute/status", dock_status, retain=True)
         c.publish(f"{self.base}/BatteryStateAttribute/status", battery_status, retain=True)
         if battery is not None:
@@ -690,10 +742,8 @@ class ValetudoBridge:
         if lock is not None:
             c.publish(f"{self.base}/KeyLockConfigurationCapability/enabled", "ON" if lock else "OFF", retain=True)
 
-        cleaned_area = self.dev.get("CLEANED_AREA")
         if cleaned_area is not None:
             c.publish(f"{self.base}/CurrentStatisticsCapability/area", str(int(round(float(cleaned_area) * 10000))), retain=True)
-        cleaning_time = self.dev.get("CLEANING_TIME")
         if cleaning_time is not None:
             c.publish(f"{self.base}/CurrentStatisticsCapability/time", str(int(round(float(cleaning_time) * 60))), retain=True)
         total_area = self.dev.get("TOTAL_CLEANED_AREA")
@@ -725,6 +775,30 @@ class ValetudoBridge:
             pass
         return None, {}
 
+    def _absorb_live_path(self) -> None:
+        """Inkrementelle Pfadsegmente (tr) aus Live-P-Frames (6.1) sammeln.
+
+        Bei aktiver Live-Karte (Upload 0/1) fuellt ``main.py`` ``device.map_path``
+        nicht, sodass ohne eigene Sammlung jeder P-Frame die Spur des vorherigen
+        ersetzen wuerde.
+        """
+        live_prop = self.dev.props.get("6.1")
+        if not isinstance(live_prop, str) or not live_prop or live_prop == self._last_live_blob:
+            return
+        self._last_live_blob = live_prop
+        try:
+            lraw = decode_frame(live_prop)
+            lw = int.from_bytes(lraw[19:21], "little")
+            lh = int.from_bytes(lraw[21:23], "little")
+            if len(lraw) <= HEADER + lw * lh:
+                return
+            linfo = json.loads(lraw[HEADER + lw * lh :].decode("utf-8"))
+            tr = linfo.get("tr") if isinstance(linfo, dict) else None
+            if isinstance(tr, str) and tr and not self._live_path.endswith(tr):
+                self._live_path = (self._live_path + tr)[-30000:]
+        except (ValueError, UnicodeDecodeError):
+            pass
+
     def _map_signature(self, root: Path, names_stamp: tuple[int, int] | None) -> tuple[Any, ...]:
         file_stamps = []
         for name in ("0", "1", "9", "9.frame"):
@@ -739,6 +813,7 @@ class ValetudoBridge:
             tuple(file_stamps),
             live_prop if isinstance(live_prop, str) else "",
             self.dev.map_path,
+            self._live_path,
             names_stamp,
         )
 
@@ -781,6 +856,13 @@ class ValetudoBridge:
         if not decoded:
             return False
         raw, width, height, info = decoded
+        base_tr = info.get("tr") if isinstance(info.get("tr"), str) else ""
+        if base_tr and base_tr != self._last_base_tr:
+            # Vollstaendiger I-Frame (z. B. neuer 0/1-Upload) uebernimmt seine Spur.
+            self._last_base_tr = base_tr
+            if len(base_tr) >= len(self._live_path):
+                self._live_path = base_tr[-30000:]
+        effective_path = self.dev.map_path or self._live_path
         try:
             _vmap, png_bytes, segments, geom = build_valetudo_map(
                 raw,
@@ -788,7 +870,7 @@ class ValetudoBridge:
                 height,
                 info,
                 live_blob=live_prop if isinstance(live_prop, str) else None,
-                map_path=self.dev.map_path,
+                map_path=effective_path,
                 room_name_overrides=overrides,
                 saved_raw=saved[0] if saved else None,
                 saved_info=saved[3] if saved else None,

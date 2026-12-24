@@ -14,6 +14,7 @@ from valetudo import (
     ValetudoBridge,
     valetudo_battery_status,
     valetudo_dock_status,
+    valetudo_error_text,
     valetudo_status,
     valetudo_status_flag,
 )
@@ -67,8 +68,16 @@ class ValetudoHelperTests(unittest.TestCase):
         self.assertEqual(valetudo_status("WASHING"), "docked")
         self.assertEqual(valetudo_status("RETURNING_TO_WASH"), "returning")
         self.assertEqual(valetudo_status_flag("WASHING", 1, 0), "resumable")
+        self.assertEqual(valetudo_status_flag("CHARGING", 1, 0), "resumable")
+        self.assertEqual(valetudo_status_flag("CLEAN_ADD_WATER", 1, 0), "resumable")
         self.assertEqual(valetudo_status_flag("WASHING", 0, 0), "none")
+        self.assertEqual(valetudo_status_flag("CHARGING", 0, 0), "none")
         self.assertEqual(valetudo_status_flag("BUILDING", 0, 0), "mapping")
+        self.assertEqual(valetudo_error_text("REMOVE_MOP", state_name="DRYING"), "No error")
+        self.assertEqual(valetudo_error_text("REMOVE_MOP", state_name="CHARGING", has_wash_base=True), "No error")
+        self.assertEqual(valetudo_error_text("REMOVE_MOP", state_name="CHARGING", has_wash_base=False), "remove_mop")
+        self.assertEqual(valetudo_error_text("BATTERY_LOW", charging=True), "No error")
+        self.assertEqual(valetudo_error_text("BRUSH", state_name="ERROR"), "brush")
         self.assertEqual(valetudo_dock_status("DRYING", 0, None), "drying")
         self.assertEqual(valetudo_dock_status("WASHING", 0, None), "cleaning")
         self.assertEqual(valetudo_dock_status("AUTO_EMPTYING", 0, None), "emptying")
@@ -277,6 +286,41 @@ class ValetudoBridgeTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.15)
         self.assertIsNone(self.bridge._map_timer)
         self.assertGreater(len(self.client.published), count_before)
+
+    async def test_live_pframe_path_accumulates_without_device_map_path(self):
+        make_saved_map(self.data_dir)
+        self.dev.props["2.1"] = 1  # SWEEPING
+        self.dev.props["4.3"] = 5  # CLEANED_AREA
+
+        def pframe(tr: str, x: int, y: int) -> str:
+            raw = bytearray(27)
+            raw[4:5] = b"P"
+            raw[5:7] = x.to_bytes(2, "little", signed=True)
+            raw[7:9] = y.to_bytes(2, "little", signed=True)
+            return base64.b64encode(zlib.compress(bytes(raw) + json.dumps({"tr": tr}).encode())).decode()
+
+        # First P-frame
+        self.dev.props["6.1"] = pframe("M-1000,-500L50,0", -950, -500)
+        self.bridge.publish_state()
+        # Second P-frame with incremental delta; device.map_path remains empty
+        self.dev.props["6.1"] = pframe("L50,0L0,50", -900, -450)
+        self.bridge.publish_state()
+
+        png = self.client.last("valetudo/DreameOG/MapData/map-data-hass")
+        # Extract embedded zTXt ValetudoMap and verify all 4 accumulated points are present
+        import struct
+        pos = 8
+        vmap = None
+        while pos < len(png):
+            n = struct.unpack("!I", png[pos : pos + 4])[0]
+            if png[pos + 4 : pos + 8] == b"zTXt":
+                _, rest = png[pos + 8 : pos + 8 + n].split(b"\x00", 1)
+                vmap = json.loads(zlib.decompress(rest[1:]).decode())
+                break
+            pos += 12 + n
+        self.assertIsNotNone(vmap)
+        paths = [e for e in vmap["entities"] if e["type"] == "path"]
+        self.assertEqual(sum(len(p["points"]) // 2 for p in paths), 4)
 
 
 if __name__ == "__main__":
