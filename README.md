@@ -38,8 +38,9 @@ schlanken MQTT-Discovery-Modus ohne HACS.
 | **C – Valetudo-MQTT** (`mqtt_mode: valetudo`) | **Valetudo-kompatibles MQTT** inkl. Live-Karte (`ValetudoMap`-PNG), Raum- & Zonenreinigung, Verbrauchsmittel-Reset und Dock-Status — ohne HACS, ohne Tasshack, ohne CA-Bridge. Kompatibel mit Valetudo-Karten-Cards. | Mosquitto + DNS-Rewrite für `*.mt…` |
 | A – MQTT-Discovery (`mqtt_mode: default`) | Eigene, schlanke HA-Entitäten (Vacuum, Sensoren, Selects, Buttons), kein HACS nötig | Mosquitto + DNS-Rewrite für `*.mt…` |
 
-Beides gleichzeitig geht, erzeugt aber doppelte Entitäten. Empfehlung:
-**B**. Die komplette Anleitung inkl. Dashboard-Cards steht in
+A und C schließen sich aus (`mqtt_mode`). B läuft auch zusammen mit A oder C,
+erzeugt dann aber doppelte Entitäten. Empfehlung: **B**. Die komplette Anleitung
+inkl. Dashboard-Cards steht in
 [`docs/HA-ALS-APP.md`](docs/HA-ALS-APP.md).
 
 ### Modus B: Tasshack-Integration lokal
@@ -329,6 +330,13 @@ Tasshack-Integration und ohne `dreame_local_ca`-Bridge:
 - **Steuerung & Status**: `vacuum`, `dock_status`, `status_flag`, `error`,
   `battery_level`, `fan`/`water`/`mode`-Selects, `carpet_mode`/`lock_keys`-Schalter,
   Statistiken (cm²/s) sowie Verbrauchsmittel (min) inkl. Reset-Buttons
+
+**CleanGenius** bestimmt Reinigungsart, Saugstufe und Wassermenge selbst, solange
+es an ist. Wer den `mode`-Select umstellt, schaltet CleanGenius deshalb ab; zurück
+geht es über `select.valetudo_<id>_cleangenius`.
+
+`<id>` ist `valetudo_identifier` in Kleinbuchstaben. Die Entity-IDs gelten für neu
+angelegte Entitäten ab Home Assistant 2025.10; bereits vorhandene behalten ihren Namen.
 
 > Für die Karte reicht `lan_ip` (Upload-Port `19980`/`8443`); die
 > API-Emulation auf Port `13267` und `eu.iot.dreame.tech`-DNS-Rewrites werden
@@ -781,7 +789,16 @@ Set `mqtt_host` to the Mosquitto host, configure `mqtt_username`/
   statistics and consumable reset buttons — no HACS, no Tasshack integration,
   and no CA bridge required.
 
-Do not run Mode A/C and Mode B at the same time unless you want duplicate entities.
+While CleanGenius is on it decides mode, suction and water itself. Changing the
+`mode` select therefore turns CleanGenius off; `select.valetudo_<id>_cleangenius`
+turns it back on.
+
+Entity IDs are `<domain>.valetudo_<id>_...` (`<id>` = `valetudo_identifier` in
+lower case) for newly created entities on Home Assistant 2025.10 or later; existing
+entities keep their name.
+
+Modes A and C exclude each other (`mqtt_mode`). Do not run either together with
+Mode B unless you want duplicate entities.
 
 ### 12. Development without Home Assistant
 

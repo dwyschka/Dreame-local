@@ -10,8 +10,10 @@ import unittest
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dreame_local" / "app"))
+from maps import trim_path
 from valetudo_map import (
     MapGeometry,
+    _parse_path_segments,
     build_valetudo_map,
     decode_map_frame,
     dreame_angle_to_valetudo,
@@ -244,6 +246,33 @@ class ValetudoMapTests(unittest.TestCase):
         self.assertIn("charger_location", ent_types)
         self.assertIn("robot_position", ent_types)
         self.assertIn("virtual_wall", ent_types)
+
+    def test_long_path_keeps_its_place_and_its_newest_points(self):
+        geom = MapGeometry(1, 300, 300, 50, -7000, -7000)
+
+        def points(path: str, **kw) -> list[tuple[int, int]]:
+            segs = _parse_path_segments(path, geom, **kw)
+            return [(seg[i], seg[i + 1]) for seg in segs for i in range(0, len(seg), 2)]
+
+        steps = "".join(f"L{50 if i // 100 % 2 == 0 else -50},{0 if i % 100 else 50}" for i in range(6000))
+        path = "W5000,-6000" + steps
+        full = points(path)
+        self.assertEqual(len(full), 6001)
+
+        # cut by length: starts at an absolute point, the rest lies exactly where it was
+        short = trim_path(path, 30000)
+        self.assertLessEqual(len(short), 30000)
+        self.assertTrue(short.startswith("W"))
+        kept = points(short)
+        self.assertGreater(len(kept), 5000)
+        self.assertEqual(kept, full[-len(kept):])
+        self.assertEqual(trim_path(path, len(path)), path)
+
+        # cut by points: the oldest go, never the newest, across segments too
+        self.assertEqual(points(path, max_points=4000), full[-4000:])
+        two = "S0,0L50,0L50,0M1000,1000L50,0L50,0"
+        self.assertEqual(points(two, max_points=4), points(two)[-4:])
+        self.assertEqual(points(two, max_points=3), points(two)[-3:])
 
 
 if __name__ == "__main__":

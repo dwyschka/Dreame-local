@@ -3,8 +3,10 @@ import asyncio
 import base64
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
+import threading
 import unittest
 import zlib
 
@@ -59,6 +61,26 @@ def make_saved_map(data_dir: Path, uid: str = "u1", did: str = "12345") -> None:
     path = data_dir / "uploads" / "ali_dreame" / uid / did / "9"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"curr_id": 24, "mapstr": [{"map": blob}]}))
+
+
+def png_map(png: bytes) -> dict:
+    """The ValetudoMap JSON inside the PNG's zTXt chunk."""
+    pos = 8
+    while pos < len(png):
+        n = struct.unpack("!I", png[pos : pos + 4])[0]
+        if png[pos + 4 : pos + 8] == b"zTXt":
+            _, rest = png[pos + 8 : pos + 8 + n].split(b"\x00", 1)
+            return json.loads(zlib.decompress(rest[1:]).decode())
+        pos += 12 + n
+    raise AssertionError("no zTXt chunk")
+
+
+def pframe(tr: str, x: int, y: int) -> str:
+    raw = bytearray(27)
+    raw[4:5] = b"P"
+    raw[5:7] = x.to_bytes(2, "little", signed=True)
+    raw[7:9] = y.to_bytes(2, "little", signed=True)
+    return base64.b64encode(zlib.compress(bytes(raw) + json.dumps({"tr": tr}).encode())).decode()
 
 
 class ValetudoHelperTests(unittest.TestCase):
@@ -140,6 +162,9 @@ class ValetudoBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cam_cfg["topic"], "valetudo/DreameOG/MapData/map-data-hass")
         self.assertEqual(cam_cfg["availability_topic"], "valetudo/DreameOG/$state")
         self.assertEqual(cam_cfg["payload_available"], "ready")
+        # Home Assistant no longer reads object_id; default_entity_id names the entity
+        self.assertEqual(cam_cfg["default_entity_id"], "camera.valetudo_dreameog_map_data")
+        self.assertNotIn("object_id", cam_cfg)
 
         vac_cfg = json.loads(
             self.client.last("homeassistant/vacuum/valetudo_dreameog/valetudo_dreameog/config")
@@ -278,7 +303,7 @@ class ValetudoBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.bridge.publish_map(force=False))
 
         # Rapid change within throttle window -> deferred, then delivered automatically
-        self.dev.map_path = "M-1000,-500L50,50"
+        self.bridge._live_path = "M-1000,-500L50,50"
         self.assertFalse(self.bridge.publish_map(force=False))
         self.assertIsNotNone(self.bridge._map_timer)
 
@@ -292,13 +317,6 @@ class ValetudoBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.dev.props["2.1"] = 1  # SWEEPING
         self.dev.props["4.3"] = 5  # CLEANED_AREA
 
-        def pframe(tr: str, x: int, y: int) -> str:
-            raw = bytearray(27)
-            raw[4:5] = b"P"
-            raw[5:7] = x.to_bytes(2, "little", signed=True)
-            raw[7:9] = y.to_bytes(2, "little", signed=True)
-            return base64.b64encode(zlib.compress(bytes(raw) + json.dumps({"tr": tr}).encode())).decode()
-
         # First P-frame
         self.dev.props["6.1"] = pframe("M-1000,-500L50,0", -950, -500)
         self.bridge.publish_state()
@@ -307,20 +325,116 @@ class ValetudoBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.publish_state()
 
         png = self.client.last("valetudo/DreameOG/MapData/map-data-hass")
-        # Extract embedded zTXt ValetudoMap and verify all 4 accumulated points are present
-        import struct
-        pos = 8
-        vmap = None
-        while pos < len(png):
-            n = struct.unpack("!I", png[pos : pos + 4])[0]
-            if png[pos + 4 : pos + 8] == b"zTXt":
-                _, rest = png[pos + 8 : pos + 8 + n].split(b"\x00", 1)
-                vmap = json.loads(zlib.decompress(rest[1:]).decode())
-                break
-            pos += 12 + n
-        self.assertIsNotNone(vmap)
+        vmap = png_map(png)
         paths = [e for e in vmap["entities"] if e["type"] == "path"]
         self.assertEqual(sum(len(p["points"]) // 2 for p in paths), 4)
+
+    async def test_mode_on_a_wash_base_is_packed_and_swapped(self):
+        mode_topic = "valetudo/DreameOG/OperationModeControlCapability/preset"
+        self.dev.props["4.25"] = 0  # SELF_WASH_BASE_STATUS: a base that washes the mop
+        for raw, name in ((0, "vacuum_and_mop"), (1, "mop"), (2, "vacuum"), (3, "vacuum_then_mop")):
+            # wash interval 10 m2 and mop pad humidity 2 in the upper bytes
+            self.dev.props["4.23"] = raw | 10 << 8 | 2 << 16
+            self.bridge.publish_state()
+            self.assertEqual(self.client.last(mode_topic), name)
+
+        self.dev.props["4.23"] = 0 | 10 << 8 | 2 << 16
+        self.bridge.handle_command(mode_topic + "/set", "vacuum")
+        await asyncio.sleep(0.05)
+        # only the mode changes, interval and humidity stay
+        self.assertEqual(self.sent[-1][1][0]["value"], 2 | 10 << 8 | 2 << 16)
+
+        self.dev.props["4.23"] = 0
+        self.bridge.handle_command(mode_topic + "/set", "vacuum")
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.sent[-1][1][0]["value"], 2)
+
+    async def test_choosing_a_mode_turns_cleangenius_off(self):
+        # CleanGenius overrides the mode when a run starts (seen on an L10s Ultra Gen 2)
+        topic = "valetudo/DreameOG/OperationModeControlCapability/preset/set"
+        self.dev.props.update({"4.25": 0, "4.23": 0, "4.50": '[{"k":"AutoDry","v":1},{"k":"SmartHost","v":2}]'})
+        self.bridge.publish_state()
+        self.assertEqual(self.client.last("valetudo/DreameOG/CleanGenius/preset"), "deep_cleaning")
+
+        self.bridge.handle_command(topic, "vacuum")
+        await asyncio.sleep(0.05)
+        self.assertEqual(
+            [(p[0]["piid"], p[0].get("value")) for _m, p in self.sent],
+            [(50, '{"k":"SmartHost","v":0}'), (50, None), (23, 2)],
+        )
+
+        # already off, or a robot without it: only the mode
+        for settings in ('{"k":"SmartHost","v":0}', '[{"k":"AutoDry","v":1}]', None, "kaputt"):
+            self.sent.clear()
+            self.dev.props["4.50"] = settings
+            self.bridge.handle_command(topic, "vacuum")
+            await asyncio.sleep(0.02)
+            self.assertEqual([p[0]["piid"] for _m, p in self.sent], [23])
+
+        self.sent.clear()
+        self.bridge.handle_command("valetudo/DreameOG/CleanGenius/preset/set", "deep_cleaning")
+        await asyncio.sleep(0.02)
+        self.assertEqual(self.sent[0][1][0]["value"], '{"k":"SmartHost","v":2}')
+
+    async def test_start_after_a_pause_keeps_the_path(self):
+        start = "valetudo/DreameOG/BasicControlCapability/operation/set"
+        for paused in ({"2.1": 3}, {"2.1": 13, "4.17": 1}):  # PAUSED; docked with an unfinished run
+            self.dev.props.update({"2.1": 13, "4.17": 0, **paused})
+            self.dev.map_path = self.bridge._live_path = "S100,100L50,0"
+            self.bridge.handle_command(start, "START")
+            await asyncio.sleep(0.02)
+            self.assertEqual(self.sent[-1][0], "action")
+            self.assertEqual((self.dev.map_path, self.bridge._live_path), ("S100,100L50,0",) * 2)
+
+        # a new run starts with an empty map
+        self.dev.props.update({"2.1": 13, "4.17": 0})
+        self.bridge.handle_command(start, "START")
+        await asyncio.sleep(0.02)
+        self.assertEqual((self.dev.map_path, self.bridge._live_path), ("", ""))
+
+    async def test_path_goes_on_when_the_device_path_stands_still(self):
+        # main.py stops feeding device.map_path as soon as the robot uploads a live map
+        make_saved_map(self.data_dir)
+        self.dev.props.update({"2.1": 1, "4.3": 5})
+        self.dev.map_path = "S-1000,-500L50,0"
+        self.dev.props["6.1"] = pframe("S-1000,-500L50,0", -950, -500)
+        self.bridge.publish_state()
+        for tr, x, y in (("L50,0L0,50", -900, -450), ("L50,0", -850, -450)):
+            self.dev.props["6.1"] = pframe(tr, x, y)
+            self.bridge.publish_state()
+        vmap = png_map(self.client.last("valetudo/DreameOG/MapData/map-data-hass"))
+        paths = [e["points"] for e in vmap["entities"] if e["type"] == "path"]
+        self.assertEqual(sum(len(p) // 2 for p in paths), 5)
+
+    async def test_mqtt_callbacks_hand_over_to_the_event_loop(self):
+        seen: list[tuple[str, int]] = []
+        self.bridge.publish_state = lambda: seen.append(("state", threading.get_ident()))  # type: ignore[method-assign]
+        self.bridge.handle_command = lambda *_: seen.append(("cmd", threading.get_ident())) or True  # type: ignore[method-assign]
+
+        class Msg:
+            topic = "valetudo/DreameOG/BasicControlCapability/operation/set"
+            payload = b"HOME"
+
+        def paho_thread() -> None:
+            self.bridge._on_connect(self.client, None, None, 0)
+            self.bridge._on_message(self.client, None, Msg)
+
+        thread = threading.Thread(target=paho_thread)
+        thread.start()
+        thread.join()
+        self.assertEqual(seen, [])
+        await asyncio.sleep(0.02)
+        self.assertEqual(seen, [("state", threading.get_ident()), ("cmd", threading.get_ident())])
+
+    async def test_a_failed_command_is_logged(self):
+        async def offline(*_args, **_kw):
+            raise RuntimeError("Roboter nicht verbunden")
+
+        self.dev.send = offline  # type: ignore[method-assign]
+        with self.assertLogs("valetudo", "WARNING") as logs:
+            self.bridge.handle_command("valetudo/DreameOG/LocateCapability/locate/set", "PERFORM")
+            await asyncio.sleep(0.05)
+        self.assertIn("Roboter nicht verbunden", logs.output[0])
 
 
 if __name__ == "__main__":

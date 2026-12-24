@@ -20,12 +20,15 @@ import paho.mqtt.client as mqtt
 
 import events
 from device import Device, HA_STATE, STATE_NAMES
-from maps import HEADER, decode_frame
+from maps import HEADER, decode_frame, trim_path
 from valetudo_map import MapGeometry, build_valetudo_map, load_active_map_with_saved
 
 log = logging.getLogger("valetudo")
 
-# Dreame-Werte <-> Valetudo-Presets
+# Laengste gesammelte Live-Spur (Zeichen); reicht fuer mehrere Stunden Reinigung
+MAX_LIVE_PATH = 120_000
+
+# Dreame-Werte <-> Valetudo-Presets (Reinigungsart: Device.cleaning_mode)
 DREAME_TO_VALETUDO_FAN: dict[int, str] = {0: "low", 1: "medium", 2: "high", 3: "max"}
 VALETUDO_TO_DREAME_FAN: dict[str, int] = {v: k for k, v in DREAME_TO_VALETUDO_FAN.items()}
 
@@ -39,6 +42,10 @@ DREAME_TO_VALETUDO_MODE: dict[int, str] = {
     3: "vacuum_then_mop",
 }
 VALETUDO_TO_DREAME_MODE: dict[str, int] = {v: k for k, v in DREAME_TO_VALETUDO_MODE.items()}
+
+# Kennt Valetudo nicht (es schaltet CleanGenius immer ab); Namen wie in Tasshack
+CLEANGENIUS_NAMES: dict[int, str] = {0: "off", 1: "routine_cleaning", 2: "deep_cleaning"}
+CLEANGENIUS_VALUES: dict[str, int] = {v: k for k, v in CLEANGENIUS_NAMES.items()}
 
 # Zusaetzliche Stations-Zustaende, die in Valetudo als "docked" gelten
 _DOCKED_STATES = frozenset({
@@ -197,7 +204,8 @@ class ValetudoBridge:
         self._map_timer: asyncio.TimerHandle | None = None
         self._last_segments: dict[str, str] | None = None
         self._geometry: MapGeometry | None = None
-        self._live_path: str = ""
+        # Spur der letzten Reinigung ueber einen Neustart hinweg weiterfuehren
+        self._live_path: str = device.map_path
         self._last_live_blob: str = ""
         self._last_base_tr: str = ""
         self._last_status: str = ""
@@ -246,6 +254,7 @@ class ValetudoBridge:
             f"{self.base}/FanSpeedControlCapability/preset/set",
             f"{self.base}/WaterUsageControlCapability/preset/set",
             f"{self.base}/OperationModeControlCapability/preset/set",
+            f"{self.base}/CleanGenius/preset/set",
             f"{self.base}/CarpetModeControlCapability/enabled/set",
             f"{self.base}/KeyLockConfigurationCapability/enabled/set",
             f"{self.base}/LocateCapability/locate/set",
@@ -262,28 +271,53 @@ class ValetudoBridge:
         if getattr(rc, "value", rc) not in (0, "Success"):
             log.warning("Valetudo-MQTT-Verbindung abgelehnt: %s", rc)
             return
-        self.connected = True
         log.info("Valetudo-MQTT verbunden (%s)", self.base)
-        self._discovery()
         for topic in self._command_topics():
             client.subscribe(topic)
+        self._run_in_loop(self._announce)
+
+    def _announce(self) -> None:
+        self.connected = True
+        self._discovery()
         self.publish_state()
         self.publish_map(force=True)
 
     def _on_message(self, client, userdata, msg) -> None:
         payload = msg.payload.decode(errors="replace").strip()
-        topic = msg.topic
-        log.info("Valetudo-Kommando %s = %s", topic, payload[:200])
+        log.info("Valetudo-Kommando %s = %s", msg.topic, payload[:200])
+        self._run_in_loop(self._dispatch, msg.topic, payload)
+
+    def _dispatch(self, topic: str, payload: str) -> None:
         try:
-            self.handle_command(topic, payload)
+            if not self.handle_command(topic, payload):
+                log.warning("Valetudo-Kommando nicht erkannt: %s = %s", topic, payload[:200])
         except Exception:
             log.exception("Valetudo-Kommando fehlgeschlagen")
 
+    def _run_in_loop(self, fn, *args) -> None:
+        """paho ruft aus seinem eigenen Thread: Zustand und Timer gehoeren dem Eventloop."""
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if self.loop is None or running is self.loop:
+            fn(*args)
+        else:
+            self.loop.call_soon_threadsafe(fn, *args)
+
     def _schedule(self, coro) -> None:
         if self.loop is not None:
-            asyncio.run_coroutine_threadsafe(coro, self.loop)
+            asyncio.run_coroutine_threadsafe(self._guarded(coro), self.loop)
         else:  # pragma: no cover - nur ohne Eventloop
-            asyncio.run(coro)
+            asyncio.run(self._guarded(coro))
+
+    @staticmethod
+    async def _guarded(coro) -> None:
+        """Fehler (Roboter offline, keine Antwort) ins Log statt sie zu verschlucken."""
+        try:
+            await coro
+        except Exception as exc:
+            log.warning("Valetudo-Kommando nicht ausgefuehrt: %s", exc)
 
     # ---------------------------------------------------------------- commands
     def handle_command(self, topic: str, payload: str) -> bool:
@@ -303,7 +337,7 @@ class ValetudoBridge:
                 "LOCATE": "LOCATE",
             }
             if op in action_map:
-                if op == "START":
+                if op == "START" and not self.dev.is_paused():
                     self._live_path = ""
                 self._schedule(self.dev.action(action_map[op]))
                 return True
@@ -344,7 +378,14 @@ class ValetudoBridge:
         if rest == "OperationModeControlCapability/preset/set":
             val = VALETUDO_TO_DREAME_MODE.get(payload.lower())
             if val is not None:
-                self._schedule(self.dev.set_property("CLEANING_MODE", val))
+                self._schedule(self.dev.set_cleaning_mode(val))
+                return True
+            return False
+
+        if rest == "CleanGenius/preset/set":
+            val = CLEANGENIUS_VALUES.get(payload.lower())
+            if val is not None:
+                self._schedule(self.dev.set_cleangenius(val))
                 return True
             return False
 
@@ -491,7 +532,7 @@ class ValetudoBridge:
         def cfg(component: str, suffix: str, payload: dict[str, Any]) -> None:
             obj_id = f"{uid}_{suffix}" if suffix else uid
             payload.setdefault("unique_id", obj_id)
-            payload.setdefault("object_id", obj_id)
+            payload.setdefault("default_entity_id", f"{component}.{obj_id}")
             payload.setdefault("device", dev)
             payload.setdefault("availability_topic", f"{self.base}/$state")
             payload.setdefault("payload_available", "ready")
@@ -625,6 +666,7 @@ class ValetudoBridge:
                 f"{self.base}/OperationModeControlCapability/preset",
                 ["vacuum", "mop", "vacuum_and_mop", "vacuum_then_mop"],
             ),
+            ("cleangenius", "CleanGenius", f"{self.base}/CleanGenius/preset", list(CLEANGENIUS_VALUES)),
         )
         for suffix, name, topic, options in select_specs:
             cfg(
@@ -713,7 +755,7 @@ class ValetudoBridge:
 
         fan = DREAME_TO_VALETUDO_FAN.get(self.dev.get("SUCTION_LEVEL"))
         water = DREAME_TO_VALETUDO_WATER.get(self.dev.get("WATER_VOLUME"))
-        mode = DREAME_TO_VALETUDO_MODE.get(self.dev.get("CLEANING_MODE"))
+        mode = DREAME_TO_VALETUDO_MODE.get(self.dev.cleaning_mode())
 
         c.publish(f"{self.base}/$state", "ready" if self.dev.online else "lost", retain=True)
         c.publish(f"{self.base}/StatusStateAttribute/status", status, retain=True)
@@ -735,6 +777,10 @@ class ValetudoBridge:
             c.publish(f"{self.base}/WaterUsageControlCapability/preset", water, retain=True)
         if mode:
             c.publish(f"{self.base}/OperationModeControlCapability/preset", mode, retain=True)
+
+        genius = CLEANGENIUS_NAMES.get(self.dev.cleangenius())
+        if genius:
+            c.publish(f"{self.base}/CleanGenius/preset", genius, retain=True)
 
         carpet = self.dev.get("CARPET_BOOST")
         if carpet is not None:
@@ -796,7 +842,7 @@ class ValetudoBridge:
             linfo = json.loads(lraw[HEADER + lw * lh :].decode("utf-8"))
             tr = linfo.get("tr") if isinstance(linfo, dict) else None
             if isinstance(tr, str) and tr and not self._live_path.endswith(tr):
-                self._live_path = (self._live_path + tr)[-30000:]
+                self._live_path = trim_path(self._live_path + tr, MAX_LIVE_PATH)
         except (ValueError, UnicodeDecodeError):
             pass
 
@@ -813,7 +859,6 @@ class ValetudoBridge:
         return (
             tuple(file_stamps),
             live_prop if isinstance(live_prop, str) else "",
-            self.dev.map_path,
             self._live_path,
             names_stamp,
         )
@@ -862,8 +907,7 @@ class ValetudoBridge:
             # Vollstaendiger I-Frame (z. B. neuer 0/1-Upload) uebernimmt seine Spur.
             self._last_base_tr = base_tr
             if len(base_tr) >= len(self._live_path):
-                self._live_path = base_tr[-30000:]
-        effective_path = self.dev.map_path or self._live_path
+                self._live_path = trim_path(base_tr, MAX_LIVE_PATH)
         try:
             _vmap, png_bytes, segments, geom = build_valetudo_map(
                 raw,
@@ -871,7 +915,9 @@ class ValetudoBridge:
                 height,
                 info,
                 live_blob=live_prop if isinstance(live_prop, str) else None,
-                map_path=effective_path,
+                # nicht device.map_path: das waechst nicht mehr, sobald der Roboter
+                # eine Live-Karte hochlaedt, und die Spur bliebe stehen
+                map_path=self._live_path,
                 room_name_overrides=overrides,
                 saved_raw=saved[0] if saved else None,
                 saved_info=saved[3] if saved else None,

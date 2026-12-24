@@ -12,14 +12,13 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-import re
 import struct
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from maps import HEADER, active_map, decode_frame, live_map
+from maps import HEADER, PATH_TOKEN, active_map, decode_frame, live_map
 
 INVALID_COORD = 32767
 MIN_INVALID_COORD = -32768
@@ -301,16 +300,15 @@ def _classify_pixel(value: int, frame_map: bool) -> str | int | None:
     return None
 
 
-def _parse_path_segments(raw_path: str, geom: MapGeometry, max_points: int = 4000) -> list[list[int]]:
+def _parse_path_segments(raw_path: str, geom: MapGeometry, max_points: int = 20000) -> list[list[int]]:
     """Dreame-Pfadstring (``M/S/W/l/L``) -> Liste von Valetudo-Pfadsegmenten ``[x0, y0, ...]``."""
     if not raw_path:
         return []
     segments: list[list[int]] = []
     current_seg: list[int] = []
     pos = (0, 0)
-    total = 0
 
-    for match in re.finditer(r"([MWSLl])(-?\d+),(-?\d+)", raw_path):
+    for match in PATH_TOKEN.finditer(raw_path):
         op = match.group(1)
         x = int(match.group(2))
         y = int(match.group(3))
@@ -328,12 +326,19 @@ def _parse_path_segments(raw_path: str, geom: MapGeometry, max_points: int = 400
         if len(current_seg) >= 2 and current_seg[-2] == cx and current_seg[-1] == cy:
             continue
         current_seg.extend((cx, cy))
-        total += 1
-        if total >= max_points:
-            break
 
     if len(current_seg) >= 2:
         segments.append(current_seg)
+
+    # Zu lange Spur: die aeltesten Punkte weglassen, nie die neuesten.
+    excess = sum(len(seg) for seg in segments) // 2 - max_points
+    while excess > 0 and segments:
+        points = len(segments[0]) // 2
+        if points <= excess:
+            segments.pop(0)
+        else:
+            segments[0] = segments[0][excess * 2 :]
+        excess -= points
     return segments
 
 

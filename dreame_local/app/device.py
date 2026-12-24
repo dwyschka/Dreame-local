@@ -86,15 +86,27 @@ HA_STATE = {
 }
 
 
+# CLEANING_MODE (siid 4, piid 23) auf Stationen mit Moppwaesche: ein Wert aus
+# drei Bytes (Reinigungsart | Waschintervall << 8 | Moppfeuchte << 16), und
+# Saugen/Saugen+Wischen sind gegenueber einfachen Modellen vertauscht. So lesen
+# ihn auch Valetudo (MOP_DOCK_SETTINGS) und die Tasshack-Integration.
+_WASH_BASE_MODES = {0: 2, 1: 1, 2: 0, 3: 3}
+
+# Zustaende, in denen START die laufende Reinigung fortsetzt
+_PAUSED_STATES = frozenset({"PAUSED", "WASHING_PAUSED", "MONITORING_PAUSED"})
+
+
 POLL_PROPS = [
     "STATE", "ERROR", "BATTERY_LEVEL", "CHARGING_STATUS", "STATUS", "TASK_STATUS",
-    "CLEANING_TIME", "CLEANED_AREA", "CLEANING_PROGRESS", "CLEANING_MODE", "CLEANING_PAUSED",
-    "SUCTION_LEVEL", "WATER_VOLUME", "WATER_TANK", "DRYING_PROGRESS",
+    # SELF_WASH_BASE_STATUS im selben Block: ohne ihn ist CLEANING_MODE nicht deutbar
+    "CLEANING_TIME", "CLEANED_AREA", "SELF_WASH_BASE_STATUS", "CLEANING_MODE", "CLEANING_PAUSED",
+    "SUCTION_LEVEL", "WATER_VOLUME", "WATER_TANK", "CLEANING_PROGRESS", "DRYING_PROGRESS",
     "MAIN_BRUSH_LEFT", "MAIN_BRUSH_TIME_LEFT", "SIDE_BRUSH_LEFT", "SIDE_BRUSH_TIME_LEFT",
     "FILTER_LEFT", "FILTER_TIME_LEFT", "SENSOR_DIRTY_LEFT", "SENSOR_DIRTY_TIME_LEFT",
     "TOTAL_CLEANED_AREA", "TOTAL_CLEANING_TIME", "CLEANING_COUNT",
     "SELF_CLEAN", "CHILD_LOCK", "CARPET_BOOST", "DND", "MAP_INDEX", "MAP_NAME",
-    "MOP_IN_STATION", "WATER_CHECK", "LOW_WATER_WARNING", "DRYING_TIME", "SELF_WASH_BASE_STATUS",
+    "MOP_IN_STATION", "WATER_CHECK", "LOW_WATER_WARNING", "DRYING_TIME",
+    "AUTO_SWITCH_SETTINGS",
 ]
 
 
@@ -481,7 +493,7 @@ class Device:
         a = ACTIONS.get(str(name).upper())
         if not a:
             raise ValueError(f"Unbekannte Action {name}")
-        if str(name).upper() == "START":
+        if str(name).upper() == "START" and not self.is_paused():
             self.clear_map_path()
         params: dict[str, Any] = {"did": self.did, "siid": a["siid"], "aiid": a["aiid"]}
         params["in"] = [] if piid is None else [{"piid": piid, "value": value}]
@@ -494,6 +506,61 @@ class Device:
         return await self.send(
             "set_properties", [{"did": self.did, "siid": p["siid"], "piid": p["piid"], "value": value}]
         )
+
+    def has_wash_base(self) -> bool:
+        """Station mit Moppwaesche (nur solche Geraete melden ihren Status)."""
+        return self.get("SELF_WASH_BASE_STATUS") is not None
+
+    def is_paused(self) -> bool:
+        """START setzt eine unterbrochene Reinigung fort, statt neu zu beginnen."""
+        return (
+            STATE_NAMES.get(self.get("STATE")) in _PAUSED_STATES
+            or self.get("CLEANING_PAUSED") in (1, True)
+        )
+
+    def cleaning_mode(self) -> int | None:
+        """Reinigungsart wie in ``mapping.json`` (0 Saugen, 2 Saugen+Wischen ...)."""
+        value = self.get("CLEANING_MODE")
+        if not isinstance(value, int) or value < 0:
+            return None
+        if self.has_wash_base():
+            return _WASH_BASE_MODES.get(value & 0xFF)
+        return value if value in MODE_NAMES else None
+
+    def cleangenius(self) -> int | None:
+        """CleanGenius (``SmartHost``): 0 aus, 1 Routine, 2 gruendlich; None = unbekannt."""
+        raw = self.get("AUTO_SWITCH_SETTINGS")
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            return None
+        # Der Roboter meldet die ganze Liste oder nur den geaenderten Eintrag.
+        for item in data if isinstance(data, list) else [data]:
+            if isinstance(item, dict) and item.get("k") == "SmartHost" and isinstance(item.get("v"), int):
+                return item["v"]
+        return None
+
+    async def set_cleangenius(self, level: int) -> Any:
+        value = json.dumps({"k": "SmartHost", "v": level}, separators=(",", ":"))
+        result = await self.set_property("AUTO_SWITCH_SETTINGS", value)
+        await self.get_properties(["AUTO_SWITCH_SETTINGS"])
+        return result
+
+    async def set_cleaning_mode(self, mode: int) -> Any:
+        """Reinigungsart setzen; Waschintervall und Moppfeuchte bleiben erhalten.
+
+        CleanGenius ueberschreibt sie beim naechsten Start. Wer ausdruecklich
+        eine Art waehlt, bekommt sie deshalb nur mit abgeschaltetem CleanGenius.
+        """
+        if self.cleangenius():
+            await self.set_cleangenius(0)
+        if not self.has_wash_base():
+            return await self.set_property("CLEANING_MODE", mode)
+        raw = {v: k for k, v in _WASH_BASE_MODES.items()}[mode]
+        current = self.get("CLEANING_MODE")
+        if isinstance(current, int) and current > 0:
+            raw |= current & ~0xFF
+        return await self.set_property("CLEANING_MODE", raw)
 
     def upload_root(self) -> Path:
         return upload_root(self.data_dir, self.uid, self.did)

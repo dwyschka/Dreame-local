@@ -26,13 +26,13 @@ import events
 from broker import MqttBroker
 from device import Device
 from ha import HaBridge
-from maps import active_map, decode_frame, frame_map_id, live_map
+from maps import active_map, decode_frame, frame_map_id, live_map, trim_path
 from valetudo import ValetudoBridge
 from web import Web
 
 HERE = Path(__file__).resolve().parent
 OPTIONS = Path(os.environ.get("OPTIONS_FILE", "/data/options.json"))
-VERSION = "0.9.13"
+VERSION = "0.10.0"
 
 
 def load_options() -> dict:
@@ -400,9 +400,7 @@ async def amain() -> int:
             linfo = json.loads(bytes(raw[27 + lw * lh:]).decode("utf8"))
             tr = linfo.get("tr")
             if isinstance(tr, str) and tr and not device.map_path.endswith(tr):
-                device.map_path += tr
-                if len(device.map_path) > 30000:
-                    device.map_path = device.map_path[-30000:]
+                device.map_path = trim_path(device.map_path + tr, 30000)
                 try:
                     (data_dir / "map_path.txt").write_text(device.map_path)
                 except OSError:
