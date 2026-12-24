@@ -182,10 +182,17 @@ class ValetudoMapTests(unittest.TestCase):
 
     def test_extract_room_names_handles_overrides_and_bad_base64(self):
         names = extract_room_names(
-            {"seg_inf": {"1": {"name": base64.b64encode(b"Bad").decode()}, "2": {"name": "Kueche"}}},
+            {
+                "seg_inf": {
+                    "1": {"name": base64.b64encode(b"Bad").decode()},
+                    "2": {"name": "Kueche"},
+                    "3": {"type": 6, "index": 0},
+                    "4": {"type": 2, "index": 1},
+                }
+            },
             overrides={"1": "Badezimmer"},
         )
-        self.assertEqual(names, {"1": "Badezimmer", "2": "Kueche"})
+        self.assertEqual(names, {"1": "Badezimmer", "2": "Kueche", "3": "Bathroom", "4": "Bedroom 1"})
 
     def test_load_active_map_priority(self):
         with tempfile.TemporaryDirectory() as tmp:

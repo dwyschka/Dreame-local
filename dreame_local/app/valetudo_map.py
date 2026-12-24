@@ -38,6 +38,25 @@ _COLOR_BG = (26, 30, 36)
 _COLOR_FLOOR = (110, 126, 148)
 _COLOR_WALL = (225, 232, 240)
 
+# Standard-Raumtypen aus Dreames seg_inf (type != 0 hat keinen eigenen name-String)
+SEGMENT_TYPE_NAMES: dict[int, str] = {
+    1: "Living Room",
+    2: "Bedroom",
+    3: "Study",
+    4: "Kitchen",
+    5: "Dining Hall",
+    6: "Bathroom",
+    7: "Balcony",
+    8: "Corridor",
+    9: "Utility Room",
+    10: "Closet",
+    11: "Meeting Room",
+    12: "Office",
+    13: "Fitness Area",
+    14: "Recreation Area",
+    15: "Secondary Bedroom",
+}
+
 
 @dataclass(frozen=True)
 class MapGeometry:
@@ -125,6 +144,13 @@ def extract_room_names(info: dict[str, Any], overrides: dict[str, str] | None = 
             if not isinstance(meta, dict):
                 continue
             name = _decode_room_name(meta.get("name"))
+            if not name:
+                rtype = meta.get("type")
+                if isinstance(rtype, int) and rtype in SEGMENT_TYPE_NAMES:
+                    name = SEGMENT_TYPE_NAMES[rtype]
+                    idx = meta.get("index")
+                    if isinstance(idx, int) and idx > 0:
+                        name = f"{name} {idx}"
             if name:
                 names[str(sid)] = name
     if overrides:
