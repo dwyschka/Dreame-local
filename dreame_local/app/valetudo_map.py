@@ -157,18 +157,23 @@ def decode_map_frame(blob: str) -> tuple[bytes, int, int, dict[str, Any]] | None
     return raw, width, height, info
 
 
-def load_active_map(
+def load_active_map_with_saved(
     upload_dir: Path,
     live_prop: str | None = None,
-) -> tuple[bytes, int, int, dict[str, Any]] | None:
-    """Aktive Dreame-Karte laden: Live-Upload (0/1) > neuere aus (9, 9.frame) > 6.1."""
-    live = live_map(upload_dir)
-    if live:
-        decoded = decode_map_frame(live)
-        if decoded:
-            return decoded
+) -> tuple[
+    tuple[bytes, int, int, dict[str, Any]] | None,
+    tuple[bytes, int, int, dict[str, Any]] | None,
+]:
+    """Aktive Karte und zugehoerige gespeicherte Karte (Metadaten-Fallback) laden.
 
-    best: tuple[float, tuple[bytes, int, int, dict[str, Any]]] | None = None
+    Live-Karten (Upload 0/1) enthalten oft weder ``seg_inf`` (Raumnamen) noch
+    ``vw`` (Sperrzonen) oder eine gueltige Stationsposition im Header. Diese
+    Felder liegen in der gespeicherten Karte (Upload 9) im selben
+    Roboter-Koordinatensystem (mm) und werden beim Bauen der ValetudoMap
+    ergaenzt.
+    """
+    saved: tuple[bytes, int, int, dict[str, Any]] | None = None
+    best_saved: tuple[float, tuple[bytes, int, int, dict[str, Any]]] | None = None
     current = active_map(upload_dir / "9")
     if current:
         decoded = decode_map_frame(current["blob"])
@@ -177,24 +182,42 @@ def load_active_map(
                 mtime = (upload_dir / "9").stat().st_mtime
             except OSError:
                 mtime = 0.0
-            best = (mtime, decoded)
+            best_saved = (mtime, decoded)
 
     frame_path = upload_dir / "9.frame"
     if frame_path.is_file():
         try:
             decoded = decode_map_frame(frame_path.read_text(errors="replace"))
             mtime = frame_path.stat().st_mtime
-            if decoded and (best is None or mtime > best[0]):
-                best = (mtime, decoded)
+            if decoded and (best_saved is None or mtime > best_saved[0]):
+                best_saved = (mtime, decoded)
         except OSError:
             pass
 
-    if best is not None:
-        return best[1]
+    if best_saved is not None:
+        saved = best_saved[1]
+
+    live = live_map(upload_dir)
+    if live:
+        decoded = decode_map_frame(live)
+        if decoded:
+            return decoded, saved
+
+    if saved is not None:
+        return saved, None
 
     if live_prop:
-        return decode_map_frame(live_prop)
-    return None
+        return decode_map_frame(live_prop), None
+    return None, None
+
+
+def load_active_map(
+    upload_dir: Path,
+    live_prop: str | None = None,
+) -> tuple[bytes, int, int, dict[str, Any]] | None:
+    """Aktive Dreame-Karte laden: Live-Upload (0/1) > neuere aus (9, 9.frame) > 6.1."""
+    active, _saved = load_active_map_with_saved(upload_dir, live_prop)
+    return active
 
 
 def _classify_pixel(value: int, frame_map: bool) -> str | int | None:
@@ -369,6 +392,8 @@ def build_valetudo_map(
     live_blob: str | None = None,
     map_path: str = "",
     room_name_overrides: dict[str, str] | None = None,
+    saved_raw: bytes | None = None,
+    saved_info: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bytes, dict[str, str], MapGeometry]:
     """Dreame-Kartenframe -> ``(valetudo_json, png_bytes, segments_dict, geometry)``."""
     map_id = int.from_bytes(raw[0:2], "little")
@@ -393,6 +418,16 @@ def build_valetudo_map(
     frame_map = bool(info.get("fsm") == 1)
     pixels = raw[HEADER : HEADER + width * height]
 
+    # Geloeschte/versteckte Raeume (delsr) ausblenden.
+    hidden_segs: set[int] = set()
+    for src in (info, saved_info):
+        if isinstance(src, dict) and isinstance(src.get("delsr"), list):
+            for sid in src["delsr"]:
+                try:
+                    hidden_segs.add(int(sid))
+                except (TypeError, ValueError):
+                    pass
+
     # Horizontale RLE-Runs je Layer (y = 0 oben).
     layer_runs: dict[str | int, list[int]] = {}
     for vy in range(height):
@@ -401,16 +436,26 @@ def build_valetudo_map(
         x = 0
         while x < width:
             kind = _classify_pixel(pixels[row_start + x], frame_map)
+            if isinstance(kind, int) and kind in hidden_segs:
+                kind = None
             if kind is None:
                 x += 1
                 continue
             start_x = x
             x += 1
-            while x < width and _classify_pixel(pixels[row_start + x], frame_map) == kind:
+            while x < width:
+                nxt = _classify_pixel(pixels[row_start + x], frame_map)
+                if isinstance(nxt, int) and nxt in hidden_segs:
+                    nxt = None
+                if nxt != kind:
+                    break
                 x += 1
             layer_runs.setdefault(kind, []).extend((start_x, vy, x - start_x))
 
-    names = extract_room_names(info, room_name_overrides)
+    # Raumnamen: gespeicherte Karte als Fallback, wenn Live-Karte kein seg_inf hat.
+    merged_names = extract_room_names(saved_info or {})
+    merged_names.update(extract_room_names(info, room_name_overrides))
+    names = merged_names
     layers: list[dict[str, Any]] = []
     segments: dict[str, str] = {}
 
@@ -468,6 +513,10 @@ def build_valetudo_map(
     charger_x = int.from_bytes(raw[11:13], "little", signed=True)
     charger_y = int.from_bytes(raw[13:15], "little", signed=True)
     charger_a = int.from_bytes(raw[15:17], "little", signed=True)
+    if not _valid_coord(charger_x, charger_y) and saved_raw is not None and len(saved_raw) >= HEADER:
+        charger_x = int.from_bytes(saved_raw[11:13], "little", signed=True)
+        charger_y = int.from_bytes(saved_raw[13:15], "little", signed=True)
+        charger_a = int.from_bytes(saved_raw[15:17], "little", signed=True)
     if _valid_coord(charger_x, charger_y):
         cx, cy = geom.mm_to_cm(charger_x, charger_y)
         entities.append({
@@ -487,6 +536,8 @@ def build_valetudo_map(
         })
 
     vw = info.get("vw")
+    if not isinstance(vw, dict) and isinstance(saved_info, dict):
+        vw = saved_info.get("vw")
     if isinstance(vw, dict):
         for line in vw.get("line") or []:
             if isinstance(line, list) and len(line) >= 4:

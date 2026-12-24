@@ -203,6 +203,41 @@ class ValetudoMapTests(unittest.TestCase):
             self.assertIsNotNone(loaded2)
             self.assertEqual(int.from_bytes(loaded2[0][0:2], "little"), 5)
 
+    def test_live_map_inherits_room_names_charger_vw_and_delsr_from_saved(self):
+        saved_raw, saved_blob = make_frame(
+            [1, 2, 4, 255],
+            2,
+            2,
+            map_id=1,
+            charger=(445, -617, 88),
+            info={
+                "seg_inf": {"1": {"name": base64.b64encode("Flur".encode()).decode()}},
+                "delsr": [4],
+                "vw": {"line": [[-500, -500, 500, -500]]},
+            },
+        )
+        # Live map has fsm=1, no seg_inf, no vw, invalid charger 32767
+        live_raw, live_blob = make_frame(
+            [1 << 2, 2 << 2, 4 << 2, 252],
+            2,
+            2,
+            map_id=1,
+            robot=(300, -500, 76),
+            charger=(32767, 32767, 32767),
+            info={"fsm": 1, "curid": 1},
+        )
+        live_dec = decode_map_frame(live_blob)
+        saved_dec = decode_map_frame(saved_blob)
+        vmap, _png, segments, _geom = build_valetudo_map(
+            *live_dec, saved_raw=saved_dec[0], saved_info=saved_dec[3]
+        )
+        # Room 4 hidden by delsr, room 1 keeps name from saved seg_inf
+        self.assertEqual(segments, {"1": "Flur", "2": "2"})
+        ent_types = [e["type"] for e in vmap["entities"]]
+        self.assertIn("charger_location", ent_types)
+        self.assertIn("robot_position", ent_types)
+        self.assertIn("virtual_wall", ent_types)
+
 
 if __name__ == "__main__":
     unittest.main()

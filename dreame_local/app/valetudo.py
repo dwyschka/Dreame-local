@@ -20,7 +20,7 @@ import paho.mqtt.client as mqtt
 
 import events
 from device import Device, HA_STATE, STATE_NAMES
-from valetudo_map import MapGeometry, build_valetudo_map, load_active_map
+from valetudo_map import MapGeometry, build_valetudo_map, load_active_map_with_saved
 
 log = logging.getLogger("valetudo")
 
@@ -745,7 +745,7 @@ class ValetudoBridge:
     def _ensure_geometry(self) -> MapGeometry | None:
         if self._geometry is not None:
             return self._geometry
-        decoded = load_active_map(self.dev.upload_root(), self.dev.props.get("6.1"))
+        decoded, _saved = load_active_map_with_saved(self.dev.upload_root(), self.dev.props.get("6.1"))
         if not decoded:
             return None
         raw, width, height, info = decoded
@@ -777,7 +777,7 @@ class ValetudoBridge:
             self._map_timer.cancel()
             self._map_timer = None
         live_prop = self.dev.props.get("6.1")
-        decoded = load_active_map(root, live_prop if isinstance(live_prop, str) else None)
+        decoded, saved = load_active_map_with_saved(root, live_prop if isinstance(live_prop, str) else None)
         if not decoded:
             return False
         raw, width, height, info = decoded
@@ -790,6 +790,8 @@ class ValetudoBridge:
                 live_blob=live_prop if isinstance(live_prop, str) else None,
                 map_path=self.dev.map_path,
                 room_name_overrides=overrides,
+                saved_raw=saved[0] if saved else None,
+                saved_info=saved[3] if saved else None,
             )
         except Exception:
             log.exception("Valetudo-Karte konnte nicht erzeugt werden")
