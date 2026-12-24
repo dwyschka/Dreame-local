@@ -293,8 +293,11 @@ def _parse_path_segments(raw_path: str, geom: MapGeometry, max_points: int = 400
             pos = (pos[0] + x, pos[1] + y)
         else:
             pos = (x, y)
-            if op in ("M", "S") and len(current_seg) >= 4:
-                segments.append(current_seg)
+            # S (Saugen), W (Saugen+Wischen) und M (Wischen) starten jeweils
+            # ein neues Pfadsegment – nie per gerader Linie mit dem alten verbinden.
+            if op in ("M", "S", "W") and current_seg:
+                if len(current_seg) >= 4:
+                    segments.append(current_seg)
                 current_seg = []
         cx, cy = geom.mm_to_cm(pos[0], pos[1])
         if len(current_seg) >= 2 and current_seg[-2] == cx and current_seg[-1] == cy:

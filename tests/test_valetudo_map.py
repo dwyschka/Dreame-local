@@ -108,7 +108,7 @@ class ValetudoMapTests(unittest.TestCase):
         living = base64.b64encode("Wohnzimmer".encode("utf-8")).decode("ascii")
         info = {
             "seg_inf": {"1": {"name": living}, "2": {"name": ""}},
-            "tr": "M-1000,-500L100,50L0,50S-800,-400L50,0",
+            "tr": "M-1000,-500L100,50L0,50S-800,-400L50,0W-600,-300L50,50",
             "vw": {
                 "line": [[-1000, -500, -500, -500]],
                 "rect": [[-900, -450, -800, -400]],
@@ -149,9 +149,9 @@ class ValetudoMapTests(unittest.TestCase):
         self.assertEqual(by_type[("floor", None)]["compressedPixels"], [2, 1, 1])
         self.assertEqual(by_type[("wall", None)]["compressedPixels"], [0, 0, 4, 3, 2, 1])
 
-        # Entities: two separate paths, charger, robot, virtual_wall, no_go_area, no_mop_area
+        # Entities: three separate paths (M, S, W), charger, robot, virtual_wall, no_go_area, no_mop_area
         ent_types = [e["type"] for e in vmap["entities"]]
-        self.assertEqual(ent_types.count("path"), 2)
+        self.assertEqual(ent_types.count("path"), 3)
         self.assertIn("charger_location", ent_types)
         self.assertIn("robot_position", ent_types)
         self.assertIn("virtual_wall", ent_types)
