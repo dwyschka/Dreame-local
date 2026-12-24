@@ -184,6 +184,7 @@ class ValetudoBridge:
         self.name = str(cfg.get("device_name") or "Dreame").strip() or "Dreame"
         self.discovery = str(cfg.get("discovery_prefix") or "homeassistant").strip("/") or "homeassistant"
         self.topic_prefix = str(cfg.get("valetudo_topic_prefix") or "valetudo").strip("/") or "valetudo"
+        self.language = str(cfg.get("valetudo_language") or "de").strip().lower() or "de"
         raw_id = str(cfg.get("valetudo_identifier") or "").strip() or self.name
         self.identifier = sanitize_identifier(raw_id)
         self.slug = f"valetudo_{self.identifier.lower()}"
@@ -874,6 +875,7 @@ class ValetudoBridge:
                 room_name_overrides=overrides,
                 saved_raw=saved[0] if saved else None,
                 saved_info=saved[3] if saved else None,
+                language=self.language,
             )
         except Exception:
             log.exception("Valetudo-Karte konnte nicht erzeugt werden")

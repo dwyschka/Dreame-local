@@ -181,18 +181,18 @@ class ValetudoMapTests(unittest.TestCase):
         self.assertEqual(robot_ent["metaData"]["angle"], 270)  # Dreame 180 -> Valetudo 270
 
     def test_extract_room_names_handles_overrides_and_bad_base64(self):
-        names = extract_room_names(
-            {
-                "seg_inf": {
-                    "1": {"name": base64.b64encode(b"Bad").decode()},
-                    "2": {"name": "Kueche"},
-                    "3": {"type": 6, "index": 0},
-                    "4": {"type": 2, "index": 1},
-                }
-            },
-            overrides={"1": "Badezimmer"},
-        )
-        self.assertEqual(names, {"1": "Badezimmer", "2": "Kueche", "3": "Bathroom", "4": "Bedroom 1"})
+        info = {
+            "seg_inf": {
+                "1": {"name": base64.b64encode(b"Bad").decode()},
+                "2": {"name": "Kueche"},
+                "3": {"type": 6, "index": 0},
+                "4": {"type": 2, "index": 1},
+            }
+        }
+        names_de = extract_room_names(info, overrides={"1": "Badezimmer"}, language="de")
+        self.assertEqual(names_de, {"1": "Badezimmer", "2": "Kueche", "3": "Bad", "4": "Schlafzimmer 1"})
+        names_en = extract_room_names(info, overrides={"1": "Badezimmer"}, language="en")
+        self.assertEqual(names_en, {"1": "Badezimmer", "2": "Kueche", "3": "Bathroom", "4": "Bedroom 1"})
 
     def test_load_active_map_priority(self):
         with tempfile.TemporaryDirectory() as tmp:

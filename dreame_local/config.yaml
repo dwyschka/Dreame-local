@@ -38,6 +38,7 @@ options:
   mqtt_mode: default
   valetudo_topic_prefix: valetudo
   valetudo_identifier: ""
+  valetudo_language: de
   discovery_prefix: homeassistant
   lan_ip: ""
   upload_host: ""
@@ -65,6 +66,7 @@ schema:
   mqtt_mode: list(default|valetudo)?
   valetudo_topic_prefix: str?
   valetudo_identifier: str?
+  valetudo_language: list(de|en)?
   discovery_prefix: str
   lan_ip: str
   upload_host: str

@@ -215,6 +215,7 @@ in `certifi` liegen.
    mqtt_mode: "default"                  # "default" = Modus A, "valetudo" = Modus C (Valetudo-MQTT + Karte)
    valetudo_topic_prefix: "valetudo"     # nur fuer mqtt_mode: valetudo
    valetudo_identifier: ""               # leer = aus device_name abgeleitet
+   valetudo_language: "de"               # Sprache fuer Dreame-Standard-Raumtypen (de|en)
    discovery_prefix: "homeassistant"
    lan_ip: "10.10.48.10"                 # IP des HA-Hosts (BindDomain + Upload-URLs)
    upload_host: ""                       # optional: Hostname statt lan_ip, z. B. eu.iot.dreame.tech

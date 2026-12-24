@@ -39,22 +39,41 @@ _COLOR_FLOOR = (110, 126, 148)
 _COLOR_WALL = (225, 232, 240)
 
 # Standard-Raumtypen aus Dreames seg_inf (type != 0 hat keinen eigenen name-String)
-SEGMENT_TYPE_NAMES: dict[int, str] = {
-    1: "Living Room",
-    2: "Bedroom",
-    3: "Study",
-    4: "Kitchen",
-    5: "Dining Hall",
-    6: "Bathroom",
-    7: "Balcony",
-    8: "Corridor",
-    9: "Utility Room",
-    10: "Closet",
-    11: "Meeting Room",
-    12: "Office",
-    13: "Fitness Area",
-    14: "Recreation Area",
-    15: "Secondary Bedroom",
+SEGMENT_TYPE_NAMES: dict[str, dict[int, str]] = {
+    "de": {
+        1: "Wohnzimmer",
+        2: "Schlafzimmer",
+        3: "Arbeitszimmer",
+        4: "Küche",
+        5: "Esszimmer",
+        6: "Bad",
+        7: "Balkon",
+        8: "Flur",
+        9: "Hauswirtschaftsraum",
+        10: "Ankleide",
+        11: "Konferenzraum",
+        12: "Büro",
+        13: "Fitnessraum",
+        14: "Freizeitbereich",
+        15: "Gästezimmer",
+    },
+    "en": {
+        1: "Living Room",
+        2: "Bedroom",
+        3: "Study",
+        4: "Kitchen",
+        5: "Dining Hall",
+        6: "Bathroom",
+        7: "Balcony",
+        8: "Corridor",
+        9: "Utility Room",
+        10: "Closet",
+        11: "Meeting Room",
+        12: "Office",
+        13: "Fitness Area",
+        14: "Recreation Area",
+        15: "Secondary Bedroom",
+    },
 }
 
 
@@ -135,8 +154,14 @@ def _decode_room_name(raw_name: Any) -> str:
     return text if all(ch.isprintable() for ch in text) else ""
 
 
-def extract_room_names(info: dict[str, Any], overrides: dict[str, str] | None = None) -> dict[str, str]:
-    """Raumnamen aus ``seg_inf`` (base64) plus lokalen Ueberschreibungen (room_names.json)."""
+def extract_room_names(
+    info: dict[str, Any],
+    overrides: dict[str, str] | None = None,
+    *,
+    language: str = "de",
+) -> dict[str, str]:
+    """Raumnamen aus ``seg_inf`` (base64 + Standard-Typen) plus lokalen Ueberschreibungen."""
+    type_names = SEGMENT_TYPE_NAMES.get(language.lower(), SEGMENT_TYPE_NAMES["en"])
     names: dict[str, str] = {}
     seg_inf = info.get("seg_inf")
     if isinstance(seg_inf, dict):
@@ -146,8 +171,8 @@ def extract_room_names(info: dict[str, Any], overrides: dict[str, str] | None = 
             name = _decode_room_name(meta.get("name"))
             if not name:
                 rtype = meta.get("type")
-                if isinstance(rtype, int) and rtype in SEGMENT_TYPE_NAMES:
-                    name = SEGMENT_TYPE_NAMES[rtype]
+                if isinstance(rtype, int) and rtype in type_names:
+                    name = type_names[rtype]
                     idx = meta.get("index")
                     if isinstance(idx, int) and idx > 0:
                         name = f"{name} {idx}"
@@ -423,6 +448,7 @@ def build_valetudo_map(
     room_name_overrides: dict[str, str] | None = None,
     saved_raw: bytes | None = None,
     saved_info: dict[str, Any] | None = None,
+    language: str = "de",
 ) -> tuple[dict[str, Any], bytes, dict[str, str], MapGeometry]:
     """Dreame-Kartenframe -> ``(valetudo_json, png_bytes, segments_dict, geometry)``."""
     map_id = int.from_bytes(raw[0:2], "little")
@@ -482,8 +508,8 @@ def build_valetudo_map(
             layer_runs.setdefault(kind, []).extend((start_x, vy, x - start_x))
 
     # Raumnamen: gespeicherte Karte als Fallback, wenn Live-Karte kein seg_inf hat.
-    merged_names = extract_room_names(saved_info or {})
-    merged_names.update(extract_room_names(info, room_name_overrides))
+    merged_names = extract_room_names(saved_info or {}, language=language)
+    merged_names.update(extract_room_names(info, room_name_overrides, language=language))
     names = merged_names
     layers: list[dict[str, Any]] = []
     segments: dict[str, str] = {}
