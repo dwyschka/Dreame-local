@@ -27,6 +27,7 @@ from broker import MqttBroker
 from device import Device
 from ha import HaBridge
 from maps import active_map, decode_frame, frame_map_id, live_map
+from valetudo import ValetudoBridge
 from web import Web
 
 HERE = Path(__file__).resolve().parent
@@ -48,6 +49,9 @@ def load_options() -> dict:
         "mqtt_port",
         "mqtt_username",
         "mqtt_password",
+        "mqtt_mode",
+        "valetudo_topic_prefix",
+        "valetudo_identifier",
         "device_name",
         "lan_ip",
         "upload_host",
@@ -72,7 +76,7 @@ def load_options() -> dict:
 
 async def upload_server(
     device: Device, port: int, cert: str, key: str, data_dir: Path, lan_ip: str = "",
-    http_port: int = 0,
+    http_port: int = 0, on_upload=None,
 ) -> None:
     """HTTPS-/HTTP-Endpunkt, an den der Roboter Karten/Logs hochlaedt."""
     ulog = logging.getLogger("upload")
@@ -129,6 +133,11 @@ async def upload_server(
         tmp.replace(target)
         ulog.info("Upload gespeichert: %s (%d Bytes)", target, size)
         events.add("upload", name=name, size=size)
+        if on_upload:
+            try:
+                on_upload(name)
+            except Exception:
+                ulog.exception("Upload-Callback fehlgeschlagen")
         return web.Response(text="ok")
 
     # Die Web-UI (8099) ist bei HA OS nur ueber Ingress erreichbar. Der
@@ -438,9 +447,14 @@ async def amain() -> int:
     )
 
     loop = asyncio.get_running_loop()
-    ha: HaBridge | None = None
+    ha: HaBridge | ValetudoBridge | None = None
+    mqtt_mode = str(opts.get("mqtt_mode") or "default").strip().lower()
     if opts.get("mqtt_host"):
-        ha = HaBridge(device, opts, loop=loop)
+        ha = (
+            ValetudoBridge(device, opts, loop=loop)
+            if mqtt_mode == "valetudo"
+            else HaBridge(device, opts, loop=loop)
+        )
 
         async def _on_state() -> None:
             ha.publish_state()
@@ -459,10 +473,15 @@ async def amain() -> int:
         mac=str(opts.get("mac") or ""),
     )
 
+    def _on_upload(_name: str) -> None:
+        if isinstance(ha, ValetudoBridge):
+            ha.publish_map(force=True)
+
     async def safe_upload() -> None:
         try:
             await upload_server(
-                device, upload_port, cert, key, data_dir, lan_ip=lan_ip, http_port=upload_http_port
+                device, upload_port, cert, key, data_dir, lan_ip=lan_ip,
+                http_port=upload_http_port, on_upload=_on_upload,
             )
         except OSError as exc:
             log.warning("HTTPS-Upload auf :%d nicht verfügbar (%s) – Karten-Uploads bleiben aus", upload_port, exc)
@@ -495,7 +514,7 @@ async def amain() -> int:
         api_port,
         web_port,
         upload_port,
-        "an" if ha else "aus",
+        f"an ({mqtt_mode})" if ha else "aus",
         did == "unknown",
     )
     try:

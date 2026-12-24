@@ -35,6 +35,9 @@ options:
   mqtt_port: 1883
   mqtt_username: ""
   mqtt_password: ""
+  mqtt_mode: default
+  valetudo_topic_prefix: valetudo
+  valetudo_identifier: ""
   discovery_prefix: homeassistant
   lan_ip: ""
   upload_host: ""
@@ -59,6 +62,9 @@ schema:
   mqtt_port: port
   mqtt_username: str
   mqtt_password: password
+  mqtt_mode: list(default|valetudo)?
+  valetudo_topic_prefix: str?
+  valetudo_identifier: str?
   discovery_prefix: str
   lan_ip: str
   upload_host: str
