@@ -3,7 +3,8 @@
 Traegt die CA des Add-ons in certifi ein, setzt den TLS-Cache der
 Dreame-Vacuum-Integration zurueck und laedt deren Eintraege neu. Damit
 ueberlebt der Trust HA-Core-Updates, ohne dass das Installationsskript
-erneut laufen muss.
+erneut laufen muss. Zusaetzlich sperrt sie den HTTPDNS-Lookup der
+Integration (>= 2.0.5), damit der lokale DNS-Rewrite wieder greift.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from homeassistant.core import HomeAssistant
 
 from .ca import find_ca, install_ca, reset_dreame_store
 from .const import DOMAIN
+from .httpdns import install_httpdns_guard
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,11 +35,24 @@ async def _apply(hass: HomeAssistant) -> bool:
         reset = await hass.async_add_executor_job(reset_dreame_store)
     except Exception:
         reset = False
+    guarded = await _guard(hass)
     if changed:
         _LOGGER.info("Dreame-Local-CA in certifi eingetragen")
     if reset:
         _LOGGER.info("TLS-Store-Cache der Dreame-Vacuum-Integration zurueckgesetzt")
-    return changed or reset
+    return changed or reset or guarded
+
+
+async def _guard(hass: HomeAssistant) -> bool:
+    """HTTPDNS-Sperre setzen; True, wenn die Integration neu laden muss."""
+    try:
+        guarded = await hass.async_add_executor_job(install_httpdns_guard)
+    except Exception as exc:  # pragma: no cover - abhaengig von der Integration
+        _LOGGER.warning("HTTPDNS-Sperre nicht gesetzt: %s", exc)
+        return False
+    if guarded:
+        _LOGGER.info("HTTPDNS-Lookup der Dreame-Vacuum-Integration gesperrt")
+    return guarded
 
 
 async def _reload_dreame(hass: HomeAssistant) -> None:
@@ -64,11 +79,18 @@ async def _wait_for_ca(hass: HomeAssistant) -> None:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     needs_reload = await _apply(hass)
-    if needs_reload:
-        async def _reload_after_start(_event) -> None:
+
+    async def _after_start(_event) -> None:
+        # Wurde die Integration erst nach der Bridge geladen, fehlt die
+        # HTTPDNS-Sperre noch; dann jetzt setzen und neu laden.
+        if await _guard(hass) or needs_reload:
             await _reload_dreame(hass)
 
-        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _reload_after_start)
+    if hass.is_running:
+        if needs_reload:
+            await _reload_dreame(hass)
+    else:
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _after_start)
 
     if find_ca() is None:
         hass.async_create_task(_wait_for_ca(hass))

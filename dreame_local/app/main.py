@@ -31,7 +31,7 @@ from web import Web
 
 HERE = Path(__file__).resolve().parent
 OPTIONS = Path(os.environ.get("OPTIONS_FILE", "/data/options.json"))
-VERSION = "0.9.12"
+VERSION = "0.9.13"
 
 
 def load_options() -> dict:
@@ -358,8 +358,6 @@ async def amain() -> int:
             changed = False
             # Bei jedem Frame neu: die aktive Etage kann sich aendern.
             saved_map_id = _saved_map_id()
-            if not saved_map_id:
-                return payload
             for param in data.get("params") or []:
                 if param.get("siid") != 6 or param.get("piid") != 1:
                     continue
@@ -367,33 +365,40 @@ async def amain() -> int:
                 if not isinstance(value, str) or not value:
                     continue
                 text = value.replace("_", "/").replace("-", "+")
-                raw = bytearray(zlib.decompress(base64.b64decode(text + "=" * (-len(text) % 4))))
+                raw = zlib.decompress(base64.b64decode(text + "=" * (-len(text) % 4)))
                 if len(raw) < 27:
                     continue
-                # Pfadsegment (tr) aus dem Live-Frame sammeln. Der I-Frame
-                # (Map 24) enthaelt keinen Pfad; ohne diese Sammlung wuerde
-                # die Action-Antwort die gefahrene Spur immer wieder leeren.
-                lw = int.from_bytes(raw[19:21], "little")
-                lh = int.from_bytes(raw[21:23], "little")
-                try:
-                    linfo = json.loads(bytes(raw[27 + lw * lh:]).decode("utf8"))
-                    tr = linfo.get("tr")
-                    if isinstance(tr, str) and tr and not device.map_path.endswith(tr):
-                        device.map_path += tr
-                        if len(device.map_path) > 30000:
-                            device.map_path = device.map_path[-30000:]
-                        try:
-                            (data_dir / "map_path.txt").write_text(device.map_path)
-                        except OSError:
-                            pass
-                except Exception:
-                    pass
-                raw[0:2] = saved_map_id.to_bytes(2, "little")
-                param["value"] = base64.b64encode(zlib.compress(bytes(raw), 9)).decode("ascii")
-                changed = True
+                if saved_map_id:
+                    _collect_path(raw)
+                # Map-ID umschreiben und P-Frames an den zuletzt an die
+                # Integration gelieferten Frame anschliessen (frames.py).
+                out = device.frames.forward(raw, saved_map_id)
+                if out != raw:
+                    param["value"] = base64.b64encode(zlib.compress(out, 9)).decode("ascii")
+                    changed = True
             return json.dumps(msg, separators=(",", ":")).encode() if changed else payload
         except Exception:
             return payload
+
+    def _collect_path(raw: bytes) -> None:
+        # Pfadsegment (tr) aus dem Live-Frame sammeln. Der I-Frame
+        # (Map 24) enthaelt keinen Pfad; ohne diese Sammlung wuerde
+        # die Action-Antwort die gefahrene Spur immer wieder leeren.
+        lw = int.from_bytes(raw[19:21], "little")
+        lh = int.from_bytes(raw[21:23], "little")
+        try:
+            linfo = json.loads(bytes(raw[27 + lw * lh:]).decode("utf8"))
+            tr = linfo.get("tr")
+            if isinstance(tr, str) and tr and not device.map_path.endswith(tr):
+                device.map_path += tr
+                if len(device.map_path) > 30000:
+                    device.map_path = device.map_path[-30000:]
+                try:
+                    (data_dir / "map_path.txt").write_text(device.map_path)
+                except OSError:
+                    pass
+        except Exception:
+            pass
 
     broker: MqttBroker
 
