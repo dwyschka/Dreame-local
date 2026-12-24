@@ -115,6 +115,7 @@ Die Bridge läuft im HA-Core-Prozess und:
 
 - hängt die CA bei jedem HA-Start erneut an `certifi` an, falls sie fehlt,
 - setzt den TLS-Cache der Dreame-Vacuum-Integration zurück,
+- sperrt den HTTPDNS-Lookup der Integration (ab Tasshack 2.0.5, siehe unten),
 - lädt vorhandene `dreame_vacuum`-Einträge nach dem Start neu.
 
 Damit entfällt das Skript nach **HA-Core-Updates**. Wichtig: Der Ordner muss
@@ -157,6 +158,28 @@ steht dort jetzt zusätzlich `API-TLS: Alert vom Client ...`.
 Der Fallback muss nach jedem **HA-Core-Update** erneut laufen, da das
 Container-Image `certifi` ersetzt. Mit der Custom Component entfällt das.
 Das Skript liegt auch im Repo unter `dreame_local/app/install_ca.sh`.
+
+#### Tasshack ≥ 2.0.5: HTTPDNS (kein Patch mehr nötig)
+
+Ab 2.0.5 löst die Integration den MQTT-Host `app.mt.<region>.iot.dreame.tech`
+nicht mehr über das System-DNS auf, sondern per HTTPDNS
+(`https://223.6.6.6/resolve`). Der DNS-Rewrite greift dann nicht, die
+Integration landet beim echten Broker und meldet
+`Device client connection failed: 4`. Scheitert der HTTPDNS-Aufruf, fällt
+sie selbst auf das System-DNS zurück – darauf bauen beide Wege:
+
+1. **Bridge (empfohlen):** Ab Bridge 1.1.0 ersetzt `dreame_local_ca` im
+   Protokollmodul der Integration nur den Namen `requests` durch einen
+   Stellvertreter, der Anfragen an `223.5.5.5`/`223.6.6.6` ablehnt. Die
+   Dateien der Integration bleiben unverändert, HACS-Updates brauchen keinen
+   neuen Patch. Bestehende Bridge aktualisieren: `install-bridge.sh` erneut
+   ausführen und `ha core restart`. Im HA-Log steht dann
+   `HTTPDNS-Lookup der Dreame-Vacuum-Integration gesperrt`.
+2. **Ohne Bridge:** Im Router/Firewall ausgehend TCP 443 vom HA-Host zu
+   `223.5.5.5` und `223.6.6.6` sperren.
+
+In beiden Fällen muss `*.mt.<region>.iot.dreame.tech` (bzw. exakt
+`app.mt.eu.iot.dreame.tech`) per DNS-Rewrite auf die HA-IP zeigen.
 
 Optional lässt sich das Zertifikat über die Optionen `api_cert`/`api_key`
 überschreiben (Pfad im Add-on oder inline-PEM); `tools/gen_local_api_cert.sh`
@@ -332,6 +355,8 @@ werden muss.
 | „Roboter verbunden" von falscher IP | Ein Testclient nutzt `device_<did>`; `device_ip` auf die echte Roboter-IP setzen und den Testclient stoppen. Der Broker wirft die alte Session bei gleicher Client-ID raus |
 | `TLS handshake failed` im Log | falsches Zertifikat in `app/certs/` (muss die Dreame-Kette sein) |
 | `Login failed: certificate verify failed` ... `CN=client` in HA | Zuerst prüfen, ob **Dreame Local CA** als Integration eingerichtet ist (`grep -o '"domain": "dreame_local_ca"' /config/.storage/core.config_entries`). Sonst `install-bridge.sh` ausführen, `ha core restart`, Integration hinzufügen. Fallback: `install-ca.sh` (nicht System-Trust-Store!) |
+| `Device client connection failed: 4` (Tasshack ≥ 2.0.5) | HTTPDNS umgeht den DNS-Rewrite: Bridge ≥ 1.1.0 installieren (`install-bridge.sh`, `ha core restart`) oder `223.5.5.5`/`223.6.6.6` TCP 443 sperren; Rewrite für `app.mt.eu.iot.dreame.tech` prüfen |
+| Roboterposition in HA springt nur alle ~15 s | Ab 0.9.13 schließen weitergeleitete P-Frames an die Karte der Integration an; Add-on aktualisieren |
 | Keine Entitäten in HA | Mosquitto/MQTT-Integration prüfen, `discovery_prefix` = `homeassistant` |
 | Roboter „offline" in der Dreame-App | **normal** im lokalen Betrieb |
 | Karte fehlt | Uploads landen in `/data/uploads`; Diagnose: `/api/diagnostics` → `uploads`, `presigned_urls`, `upload`. Der Roboter holt neue Upload-URLs nur etwa stündlich bzw. nach Neustart/Kartenänderung – nach einem Add-on-Update einmal Roboter neu starten oder kurz reinigen lassen |
@@ -607,6 +632,17 @@ Reload the integration after an add-on update.
 > The fallback must be repeated after every HA Core update. Override
 > `api_cert`/`api_key` if needed; `tools/gen_local_api_cert.sh` generates a
 > custom CA manually, but that CA must also be added to `certifi`.
+>
+> **Tasshack ≥ 2.0.5 (HTTPDNS):** the integration now resolves
+> `app.mt.<region>.iot.dreame.tech` via HTTPDNS (`https://223.6.6.6/resolve`)
+> instead of system DNS, bypassing the DNS rewrite
+> (`Device client connection failed: 4`). If that lookup fails it falls back
+> to system DNS. Bridge 1.1.0+ blocks only these HTTPDNS requests inside the
+> integration's protocol module at runtime (no file patch, survives HACS
+> updates; re-run `install-bridge.sh` + `ha core restart` to update the
+> bridge). Without the bridge, block outbound TCP 443 from the HA host to
+> `223.5.5.5` and `223.6.6.6` on your router. Either way
+> `*.mt.<region>.iot.dreame.tech` must resolve to the HA IP.
 
 ### 7. Map, live position and trail
 
@@ -617,6 +653,11 @@ The map is served by the add-on through the Dreame API emulation. With 0.3.18:
 - The cleaning trail is accumulated, shown on the map and persisted in
   `/data/map_path.txt`.
 - A new cleaning (`START`) clears the old trail.
+- Since 0.9.13 the live P-frames forwarded over MQTT always continue the
+  frame the integration last received (map ID and frame ID). If they do not
+  fit, they are sent as position-only updates (robot position, trail,
+  timestamp, no pixel delta), so the robot moves in HA as smoothly as in the
+  add-on Web UI instead of jumping every ~15 s.
 
 ### 7a. Map & room management in the add-on Web UI
 
@@ -682,6 +723,8 @@ POST http://<HA-IP>:8099/api/command   {"action":"start"}
 | `Login failed: certificate verify failed` ... `CN=client` in HA logs | First check that **Dreame Local CA** is set up (`grep -o '"domain": "dreame_local_ca"' /config/.storage/core.config_entries`). Otherwise run `install-bridge.sh`, `ha core restart`, add the integration. Fallback: `install-ca.sh` (not the system trust store) |
 | No integration entities | Check HACS integration, DNS for `eu.iot.dreame.tech`, and reload the integration |
 | Map empty / `GET /files/...` 404 | No upload yet or stale URL; check `8443`, `upload_host`, `uploads` and power-cycle the robot |
+| `Device client connection failed: 4` (Tasshack ≥ 2.0.5) | HTTPDNS bypasses the DNS rewrite: install bridge 1.1.0+ or block `223.5.5.5`/`223.6.6.6` TCP 443 |
+| Robot position in HA only jumps every ~15 s | Update to 0.9.13+ |
 | Map has no trail | Update to 0.3.18+, trigger a cleaning; the trail is persisted per run |
 | Robot offline in the Dreame app | Expected in local mode |
 | Return to the cloud | Remove the DNS rewrites and power-cycle the robot |

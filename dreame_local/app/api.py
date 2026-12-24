@@ -193,7 +193,16 @@ class DreameApi:
                 return web.Response(body=b"[]", content_type="application/json")
             log.warning("GET /files/%s: nicht gefunden", name)
             raise web.HTTPNotFound()
+        self._note_file(target)
         return web.FileResponse(target)
+
+    def _note_file(self, target: Path) -> None:
+        """Kartenframe in einer ausgelieferten Datei fuer frames.py merken."""
+        try:
+            if target.stat().st_size <= 8 * 1024 * 1024:
+                self.dev.frames.note_text(target.read_text(errors="replace").strip())
+        except OSError:
+            pass
 
     async def uploads(self, request: web.Request) -> web.Response:
         root = self.data_dir / "uploads"
@@ -369,6 +378,7 @@ class DreameApi:
                 # "Map update Failed" (_current_frame_id ist None) fuehren.
                 if siid == "6" and piid in ("1", "2"):
                     blob = self._live_map_blob() if piid == "1" else ""
+                    self.dev.frames.note_text(blob)
                     if blob:
                         item = {"siid": int(siid), "piid": int(piid), "value": blob,
                                 "code": 0, "did": self.dev.did,
@@ -403,6 +413,7 @@ class DreameApi:
         log.info("getDeviceData siid=%s piid=%s limit=%s", body.get("siid"), body.get("piid"), body.get("limit"))
         if str(body.get("siid")) == "6" and str(body.get("piid")) == "1":
             blob = self._live_map_blob()
+            self.dev.frames.note_text(blob)
             if blob:
                 return _ok(
                     {
@@ -530,6 +541,7 @@ class DreameApi:
         log.info("getDeiviceFile %s (%s)", name, "ok" if found else "fehlt")
         if not found:
             return web.Response(status=404)
+        self._note_file(target)
         return web.Response(body=target.read_bytes(), content_type="application/octet-stream")
 
     async def send_command(self, request: web.Request) -> web.Response:
@@ -579,6 +591,13 @@ class DreameApi:
                     if not found:
                         out.append({"piid": 1, "value": blob})
                     result["out"] = out
+            if (
+                method == "action"
+                and isinstance(params, dict)
+                and str(params.get("siid")) == "6"
+                and str(params.get("aiid")) == "1"
+            ):
+                self.dev.frames.note_result(result)
             return web.json_response({"code": 0, "success": True, "data": {"id": rid, "result": result}})
         except Exception as exc:
             log.warning("sendCommand %s fehlgeschlagen: %s", method, exc)

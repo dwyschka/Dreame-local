@@ -25,6 +25,9 @@ Die Bridge:
 - liest `/share/dreame-local-ca.pem` (Fallback `/config/dreame-local-ca.pem`),
 - hängt die CA bei jedem HA-Start an `certifi/cacert.pem` an, falls sie fehlt,
 - setzt den TLS-Store-Cache der Dreame-Vacuum-Integration zurück,
+- sperrt den HTTPDNS-Lookup (`223.5.5.5`/`223.6.6.6`) der Integration
+  ab Tasshack 2.0.5, damit der DNS-Rewrite für `app.mt.<region>.iot.dreame.tech`
+  greift (nur zur Laufzeit, die Dateien der Integration bleiben unverändert),
 - lädt vorhandene `dreame_vacuum`-Einträge nach dem HA-Start neu.
 
 Wenn das Add-on beim HA-Start noch nicht gestartet ist, wartet die Bridge

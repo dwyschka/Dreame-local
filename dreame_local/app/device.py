@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import events
+from frames import FrameTracker
 
 EVENT_LOG_FILE = "event_log.json"
 EVENT_LOG_MAX = 500
@@ -120,6 +121,7 @@ class Device:
         self.info: dict[str, Any] = {}
         self.map_info: str | None = None
         self.map_path = ""                       # gesammelte tr-Pfadsegmente
+        self.frames = FrameTracker()             # letzter Kartenframe der Integration
         try:
             path_file = self.data_dir / "map_path.txt"
             if path_file.is_file():
