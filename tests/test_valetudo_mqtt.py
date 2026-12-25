@@ -396,6 +396,148 @@ class ValetudoBridgeTests(unittest.IsolatedAsyncioTestCase):
         await push("kaputt")
         self.assertIsNone(self.dev.cleangenius())
 
+    def config(self, component, suffix):
+        raw = self.client.last(f"homeassistant/{component}/valetudo_dreameog/valetudo_dreameog_{suffix}/config")
+        return json.loads(raw) if raw else None
+
+    async def command(self, topic, payload):
+        self.sent.clear()
+        known = self.bridge.handle_command(f"valetudo/DreameOG/{topic}/set", payload)
+        await asyncio.sleep(0.02)
+        writes = [(p[0]["siid"], p[0]["piid"], p[0]["value"]) for m, p in self.sent if m == "set_properties"]
+        return known, writes
+
+    async def test_dock_components_and_settings_as_reported_by_an_l10s_ultra_gen_2(self):
+        optional = ("sensor/freshwater_dock_component", "sensor/wastewater_dock_component",
+                    "sensor/dustbag_dock_component", "sensor/detergent_dock_component",
+                    "number/speaker_volume", "switch/obstacle_avoidance", "switch/do_not_disturb",
+                    "text/do_not_disturb_start", "text/do_not_disturb_end",
+                    "switch/mop_auto_drying", "select/mop_drying_time")
+        # nothing reported yet: no entities without a value
+        self.bridge.publish_state()
+        for name in optional:
+            self.assertIsNone(self.config(*name.split("/")), name)
+
+        self.dev.props.update({
+            "4.25": 2, "4.21": 1, "4.40": 3, "4.50": '[{"k":"AutoDry","v":1},{"k":"SmartHost","v":2}]',
+            "5.1": True, "5.2": "22:00", "5.3": "08:00",
+            "5.4": '[{"id":0,"en":true,"st":"22:00","et":"08:00","wk":127,"ss":0}]',
+            "7.1": 75, "27.1": 0, "27.2": 0, "27.3": 0, "27.4": 0,
+        })
+        self.bridge.publish_state()
+        for name in optional:
+            cfg = self.config(*name.split("/"))
+            self.assertIsNotNone(cfg, name)
+            self.assertIsNotNone(self.client.last(cfg["state_topic"]), name)
+            self.assertEqual("command_topic" in cfg, not name.startswith("sensor/"), name)
+            if "command_topic" in cfg:
+                self.assertIn(cfg["command_topic"], self.client.subscribed)
+        base = "valetudo/DreameOG/"
+        for topic, value in (
+            ("DockComponentStateAttribute/water_tank_clean", "ok"),
+            ("SpeakerVolumeControlCapability/value", "75"),
+            ("ObstacleAvoidanceControlCapability/enabled", "ON"),
+            ("DoNotDisturbCapability/enabled", "ON"),
+            ("DoNotDisturbCapability/start", "22:00"),
+            ("DoNotDisturbCapability/end", "08:00"),
+            ("MopDockMopAutoDryingControlCapability/enabled", "ON"),
+            ("MopDockMopDryingTimeControlCapability/duration", "3h"),
+        ):
+            self.assertEqual(self.client.last(base + topic), value, topic)
+
+        self.dev.props.update({"27.1": 2, "27.2": 1, "27.3": 1, "27.4": 9, "4.21": 0})
+        self.bridge.publish_state()
+        for topic, value in (("water_tank_clean", "empty"), ("water_tank_dirty", "full"),
+                             ("dustbag", "missing"), ("detergent", "unknown")):
+            self.assertEqual(self.client.last(f"{base}DockComponentStateAttribute/{topic}"), value)
+        self.assertEqual(self.client.last(base + "ObstacleAvoidanceControlCapability/enabled"), "OFF")
+
+        # announced once, and again after a reconnect
+        topic = "homeassistant/number/valetudo_dreameog/valetudo_dreameog_speaker_volume/config"
+        self.assertEqual(sum(t == topic for t, *_ in self.client.published), 1)
+        self.bridge._on_connect(self.client, None, None, 0)
+        self.assertEqual(sum(t == topic for t, *_ in self.client.published), 2)
+
+    async def test_setting_commands(self):
+        for topic, payload, write in (
+            ("SpeakerVolumeControlCapability/value", "0", (7, 1, 0)),
+            ("SpeakerVolumeControlCapability/value", "100", (7, 1, 100)),
+            ("ObstacleAvoidanceControlCapability/enabled", "OFF", (4, 21, 0)),
+            ("MopDockMopAutoDryingControlCapability/enabled", "OFF", (4, 50, '{"k":"AutoDry","v":0}')),
+            ("MopDockMopDryingTimeControlCapability/duration", "2h", (4, 40, 2)),
+        ):
+            self.assertEqual(await self.command(topic, payload), (True, [write]), topic)
+            # the new value is read back
+            self.assertEqual(self.sent[-1][0], "get_properties")
+            self.assertEqual((self.sent[-1][1][0]["siid"], self.sent[-1][1][0]["piid"]), write[:2])
+        for topic, payload in (
+            ("SpeakerVolumeControlCapability/value", "101"),
+            ("SpeakerVolumeControlCapability/value", "-1"),
+            ("SpeakerVolumeControlCapability/value", "laut"),
+            ("ObstacleAvoidanceControlCapability/enabled", "vielleicht"),
+            ("DoNotDisturbCapability/enabled", ""),
+            ("MopDockMopDryingTimeControlCapability/duration", "9h"),
+        ):
+            self.assertEqual(await self.command(topic, payload), (False, []), (topic, payload))
+
+    async def test_do_not_disturb_writes_the_task_list(self):
+        def tasks():
+            return json.loads(self.dev.props["5.4"])
+
+        async def robot(method, params, timeout=8.0):
+            self.sent.append((method, params))
+            await asyncio.sleep(0.005)
+            if method == "set_properties":
+                self.dev.props[f"{params[0]['siid']}.{params[0]['piid']}"] = params[0]["value"]
+            return [{"code": 0}]
+
+        self.dev.send = robot
+        self.dev.props.update({"5.1": True, "5.2": "22:00", "5.3": "08:00"})
+        self.dev.props["5.4"] = (
+            '[{"id":0,"en":true,"st":"22:00","et":"08:00","wk":31,"ss":0},'
+            '{"id":3,"en":true,"st":"13:00","et":"14:00","wk":96,"ss":0}]'
+        )
+        # two changes at once must not undo each other
+        self.bridge.handle_command("valetudo/DreameOG/DoNotDisturbCapability/start/set", "21:30")
+        self.bridge.handle_command("valetudo/DreameOG/DoNotDisturbCapability/end/set", "07:15")
+        await asyncio.sleep(0.1)
+        self.assertEqual(tasks()[0], {"id": 0, "en": True, "st": "21:30", "et": "07:15", "wk": 31, "ss": 0})
+        self.assertEqual(tasks()[1]["id"], 3)
+
+        self.bridge.handle_command("valetudo/DreameOG/DoNotDisturbCapability/enabled/set", "OFF")
+        await asyncio.sleep(0.05)
+        self.assertEqual((tasks()[0]["en"], tasks()[0]["st"]), (False, "21:30"))
+        self.assertTrue(all(p[0]["piid"] == 4 for m, p in self.sent if m == "set_properties"))
+
+        before = self.dev.props["5.4"]
+        for key, bad in (("start", "24:00"), ("start", "9:00"), ("end", "21:30"), ("end", "")):
+            with self.assertLogs("valetudo", "WARNING"):
+                self.bridge.handle_command(f"valetudo/DreameOG/DoNotDisturbCapability/{key}/set", bad)
+                await asyncio.sleep(0.02)
+            self.assertEqual(self.dev.props["5.4"], before)
+
+        # empty list: the first entry is created
+        self.dev.props["5.4"] = "[]"
+        self.dev.props["5.1"] = False
+        await self.dev.set_dnd(enabled=True)
+        self.assertEqual(tasks(), [{"id": 1, "wk": 127, "ss": 0, "en": True, "st": "22:00", "et": "08:00"}])
+
+        # older robots without a list: only the changed property
+        del self.dev.props["5.4"]
+        self.sent.clear()
+        await self.dev.set_dnd(end="06:00")
+        self.assertEqual([p[0]["piid"] for m, p in self.sent if m == "set_properties"], [3])
+
+    async def test_a_rejected_setting_is_logged(self):
+        async def reject(method, params, timeout=8.0):
+            return [{"siid": 7, "piid": 1, "code": -4005}]
+
+        self.dev.send = reject
+        with self.assertLogs("valetudo", "WARNING") as logs:
+            self.bridge.handle_command("valetudo/DreameOG/SpeakerVolumeControlCapability/value/set", "50")
+            await asyncio.sleep(0.02)
+        self.assertIn("-4005", logs.output[0])
+
     async def test_start_after_a_pause_keeps_the_path(self):
         start = "valetudo/DreameOG/BasicControlCapability/operation/set"
         for paused in ({"2.1": 3}, {"2.1": 13, "4.17": 1}):  # PAUSED; docked with an unfinished run

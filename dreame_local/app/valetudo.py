@@ -47,6 +47,21 @@ VALETUDO_TO_DREAME_MODE: dict[str, int] = {v: k for k, v in DREAME_TO_VALETUDO_M
 CLEANGENIUS_NAMES: dict[int, str] = {0: "off", 1: "routine_cleaning", 2: "deep_cleaning"}
 CLEANGENIUS_VALUES: dict[str, int] = {v: k for k, v in CLEANGENIUS_NAMES.items()}
 
+# Teile der Station: (Thema, Entity-Suffix, Name, Icon, Property, Werte) wie in Valetudo
+DOCK_COMPONENTS: tuple[tuple[str, str, str, str, str, dict[int, str]], ...] = (
+    ("water_tank_clean", "freshwater", "Freshwater", "mdi:water", "CLEAN_WATER_TANK_STATUS",
+     {0: "ok", 1: "missing", 2: "empty", 3: "ok"}),  # 3 = fester Wasseranschluss
+    ("water_tank_dirty", "wastewater", "Wastewater", "mdi:water-off", "DIRTY_WATER_TANK_STATUS",
+     {0: "ok", 1: "full"}),
+    ("dustbag", "dustbag", "Dustbag", "mdi:delete", "DUST_BAG_STATUS",
+     {0: "ok", 1: "missing", 2: "full"}),
+    ("detergent", "detergent", "Detergent", "mdi:bottle-tonic", "DETERGENT_STATUS",
+     {0: "ok", 1: "missing", 2: "empty"}),
+)
+
+DRYING_TIMES: dict[int, str] = {2: "2h", 3: "3h", 4: "4h"}
+DRYING_TIME_VALUES: dict[str, int] = {v: k for k, v in DRYING_TIMES.items()}
+
 # Zusaetzliche Stations-Zustaende, die in Valetudo als "docked" gelten
 _DOCKED_STATES = frozenset({
     "CHARGING",
@@ -209,6 +224,7 @@ class ValetudoBridge:
         self._last_live_blob: str = ""
         self._last_base_tr: str = ""
         self._last_status: str = ""
+        self._announced: set[str] = set()
 
     # ------------------------------------------------------------------ setup
     def start(self) -> None:
@@ -257,6 +273,13 @@ class ValetudoBridge:
             f"{self.base}/CleanGenius/preset/set",
             f"{self.base}/CarpetModeControlCapability/enabled/set",
             f"{self.base}/KeyLockConfigurationCapability/enabled/set",
+            f"{self.base}/ObstacleAvoidanceControlCapability/enabled/set",
+            f"{self.base}/SpeakerVolumeControlCapability/value/set",
+            f"{self.base}/DoNotDisturbCapability/enabled/set",
+            f"{self.base}/DoNotDisturbCapability/start/set",
+            f"{self.base}/DoNotDisturbCapability/end/set",
+            f"{self.base}/MopDockMopAutoDryingControlCapability/enabled/set",
+            f"{self.base}/MopDockMopDryingTimeControlCapability/duration/set",
             f"{self.base}/LocateCapability/locate/set",
             f"{self.base}/AutoEmptyDockManualTriggerCapability/trigger/set",
             f"{self.base}/MopDockCleanManualTriggerCapability/trigger/set",
@@ -403,6 +426,44 @@ class ValetudoBridge:
                 return True
             return False
 
+        if rest == "ObstacleAvoidanceControlCapability/enabled/set":
+            val = _parse_bool_payload(payload)
+            if val is not None:
+                self._schedule(self.dev.change("OBSTACLE_AVOIDANCE", int(val)))
+                return True
+            return False
+
+        if rest == "SpeakerVolumeControlCapability/value/set":
+            if payload.isdecimal() and int(payload) <= 100:
+                self._schedule(self.dev.change("VOLUME", int(payload)))
+                return True
+            return False
+
+        if rest == "DoNotDisturbCapability/enabled/set":
+            val = _parse_bool_payload(payload)
+            if val is not None:
+                self._schedule(self.dev.set_dnd(enabled=val))
+                return True
+            return False
+
+        if rest in ("DoNotDisturbCapability/start/set", "DoNotDisturbCapability/end/set"):
+            self._schedule(self.dev.set_dnd(**{rest.split("/")[1]: payload}))
+            return True
+
+        if rest == "MopDockMopAutoDryingControlCapability/enabled/set":
+            val = _parse_bool_payload(payload)
+            if val is not None:
+                self._schedule(self.dev.set_switch_setting("AutoDry", int(val)))
+                return True
+            return False
+
+        if rest == "MopDockMopDryingTimeControlCapability/duration/set":
+            val = DRYING_TIME_VALUES.get(payload.lower())
+            if val is not None:
+                self._schedule(self.dev.change("DRYING_TIME", val))
+                return True
+            return False
+
         if rest == "MapSegmentationCapability/clean/set":
             self._schedule(self._clean_segments(payload))
             return True
@@ -524,24 +585,81 @@ class ValetudoBridge:
             "sw_version": self.dev.ver or "Dreame-local",
         }
 
+    def _announce_entity(self, component: str, suffix: str, payload: dict[str, Any]) -> None:
+        uid = self.slug
+        obj_id = f"{uid}_{suffix}" if suffix else uid
+        payload.setdefault("unique_id", obj_id)
+        payload.setdefault("default_entity_id", f"{component}.{obj_id}")
+        payload.setdefault("device", self._device_block())
+        payload.setdefault("availability_topic", f"{self.base}/$state")
+        payload.setdefault("payload_available", "ready")
+        payload.setdefault("payload_not_available", "lost")
+        self.client.publish(
+            f"{self.discovery}/{component}/{uid}/{obj_id}/config",
+            json.dumps(payload, ensure_ascii=False),
+            retain=True,
+        )
+
+    def _optional_entities(self) -> list[tuple[str, str, str, str | None, dict[str, Any]]]:
+        """(Art, Suffix, Thema, Wert, Discovery) fuer alles, was nicht jedes Modell hat."""
+        on_off = {None: None, False: "OFF", True: "ON"}
+        config = {"entity_category": "config"}
+        out: list[tuple[str, str, str, str | None, dict[str, Any]]] = []
+
+        def add(component: str, suffix: str, topic: str, value: Any, **extra: Any) -> None:
+            out.append((component, suffix, f"{self.base}/{topic}", value, extra))
+
+        for topic, suffix, name, icon, prop, names in DOCK_COMPONENTS:
+            raw = self.dev.get(prop)
+            add("sensor", f"{suffix}_dock_component", f"DockComponentStateAttribute/{topic}",
+                None if raw is None else names.get(raw, "unknown"),
+                name=f"{name} Dock Component", icon=icon, entity_category="diagnostic")
+
+        volume = self.dev.get("VOLUME")
+        add("number", "speaker_volume", "SpeakerVolumeControlCapability/value",
+            None if volume is None else str(volume),
+            name="Speaker volume", icon="mdi:volume-source", min=0, max=100, unit_of_measurement="%", **config)
+
+        avoid = self.dev.get("OBSTACLE_AVOIDANCE")
+        add("switch", "obstacle_avoidance", "ObstacleAvoidanceControlCapability/enabled",
+            on_off[None if avoid is None else avoid == 1],
+            name="Obstacle Avoidance", icon="mdi:cable-data", **config)
+
+        dnd = self.dev.dnd() or {}
+        add("switch", "do_not_disturb", "DoNotDisturbCapability/enabled", on_off[dnd.get("enabled")],
+            name="Do not disturb", icon="mdi:minus-circle-off", **config)
+        for key in ("start", "end"):
+            add("text", f"do_not_disturb_{key}", f"DoNotDisturbCapability/{key}", dnd.get(key),
+                name=f"Do not disturb {key}", icon="mdi:clock-outline", min=5, max=5,
+                pattern=r"^([01]\d|2[0-3]):[0-5]\d$", **config)
+
+        dry = self.dev.switch_setting("AutoDry") if self.dev.has_wash_base() else None
+        add("switch", "mop_auto_drying", "MopDockMopAutoDryingControlCapability/enabled",
+            on_off[None if dry is None else dry == 1],
+            name="Mop auto drying", icon="mdi:hair-dryer", **config)
+        add("select", "mop_drying_time", "MopDockMopDryingTimeControlCapability/duration",
+            DRYING_TIMES.get(self.dev.get("DRYING_TIME")) if self.dev.has_wash_base() else None,
+            name="Mop drying time", icon="mdi:timer-sand", options=list(DRYING_TIME_VALUES), **config)
+        return out
+
+    def _publish_optional(self) -> None:
+        """Werte melden; angekuendigt wird erst, was dieser Roboter wirklich meldet."""
+        for component, suffix, topic, value, extra in self._optional_entities():
+            if value is None:
+                continue
+            if suffix not in self._announced:
+                self._announced.add(suffix)
+                payload = {"state_topic": topic, **extra}
+                if component != "sensor":
+                    payload["command_topic"] = f"{topic}/set"
+                self._announce_entity(component, suffix, payload)
+            self.client.publish(topic, value, retain=True)
+
     def _discovery(self) -> None:
         assert self.client
-        dev = self._device_block()
+        self._announced.clear()
         uid = self.slug
-
-        def cfg(component: str, suffix: str, payload: dict[str, Any]) -> None:
-            obj_id = f"{uid}_{suffix}" if suffix else uid
-            payload.setdefault("unique_id", obj_id)
-            payload.setdefault("default_entity_id", f"{component}.{obj_id}")
-            payload.setdefault("device", dev)
-            payload.setdefault("availability_topic", f"{self.base}/$state")
-            payload.setdefault("payload_available", "ready")
-            payload.setdefault("payload_not_available", "lost")
-            self.client.publish(
-                f"{self.discovery}/{component}/{uid}/{obj_id}/config",
-                json.dumps(payload, ensure_ascii=False),
-                retain=True,
-            )
+        cfg = self._announce_entity
 
         # Vacuum (schema: state)
         cfg(
@@ -788,6 +906,8 @@ class ValetudoBridge:
         lock = self.dev.get("CHILD_LOCK")
         if lock is not None:
             c.publish(f"{self.base}/KeyLockConfigurationCapability/enabled", "ON" if lock else "OFF", retain=True)
+
+        self._publish_optional()
 
         if cleaned_area is not None:
             c.publish(f"{self.base}/CurrentStatisticsCapability/area", str(int(round(float(cleaned_area) * 10000))), retain=True)

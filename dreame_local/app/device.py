@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import secrets
 import time
 from pathlib import Path
@@ -107,8 +108,12 @@ POLL_PROPS = [
     "SELF_CLEAN", "CHILD_LOCK", "CARPET_BOOST", "DND", "MAP_INDEX", "MAP_NAME",
     "MOP_IN_STATION", "WATER_CHECK", "LOW_WATER_WARNING", "DRYING_TIME",
     "AUTO_SWITCH_SETTINGS",
+    "CLEAN_WATER_TANK_STATUS", "DIRTY_WATER_TANK_STATUS", "DUST_BAG_STATUS", "DETERGENT_STATUS",
+    "VOLUME", "OBSTACLE_AVOIDANCE", "DND_START", "DND_END", "DND_TASK",
 ]
 
+
+_CLOCK = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 
 _SWITCH_SETTINGS_KEY = "{siid}.{piid}".format(**PROPS["AUTO_SWITCH_SETTINGS"])
 
@@ -181,6 +186,7 @@ class Device:
         self._mid = int(time.time()) % 100000
         self._id = 1000
         self._pending: dict[int, asyncio.Future] = {}
+        self._dnd_lock = asyncio.Lock()
         self.last_seen = 0.0
         self.listeners: list[Callable[[], Awaitable[None]]] = []
         self.firmware_log: dict[str, Any] = {}
@@ -541,6 +547,63 @@ class Device:
             "set_properties", [{"did": self.did, "siid": p["siid"], "piid": p["piid"], "value": value}]
         )
 
+    async def change(self, prop: str, value: Any, read: list[str] | None = None) -> None:
+        """Einstellung schreiben, auf Ablehnung pruefen und den neuen Stand lesen."""
+        result = await self.set_property(prop, value)
+        for item in result if isinstance(result, list) else [result]:
+            if isinstance(item, dict) and item.get("code") not in (0, None):
+                raise RuntimeError(f"Roboter lehnt {prop} ab (Code {item['code']})")
+        await self.get_properties(read or [prop])
+
+    def _dnd_tasks(self) -> list[dict[str, Any]] | None:
+        """Ruhezeiten neuerer Modelle; None, wenn der Roboter keine Liste fuehrt."""
+        raw = self.get("DND_TASK")
+        if not isinstance(raw, str):
+            return None
+        try:
+            data = json.loads(raw or "[]")
+        except ValueError:
+            return None
+        return [t for t in data if isinstance(t, dict)] if isinstance(data, list) else None
+
+    def dnd(self) -> dict[str, Any] | None:
+        """Ruhezeit ``{enabled, start, end}``; None = nicht gemeldet."""
+        tasks = self._dnd_tasks()
+        if tasks:
+            enabled, start, end = (tasks[0].get(k) for k in ("en", "st", "et"))
+        else:
+            enabled, start, end = (self.get(p) for p in ("DND", "DND_START", "DND_END"))
+        if enabled is None and tasks is None:
+            return None
+        return {"enabled": bool(enabled), "start": start or "22:00", "end": end or "08:00"}
+
+    async def set_dnd(self, **changes: Any) -> None:
+        """``enabled``, ``start`` und/oder ``end`` aendern.
+
+        Fuehrt der Roboter eine Aufgabenliste, gilt nur sie. Geaendert wird der
+        erste Eintrag, Wochentage und weitere Eintraege bleiben. Nacheinander,
+        weil jede Aenderung die ganze Liste schreibt.
+        """
+        async with self._dnd_lock:
+            current = self.dnd()
+            if current is None:
+                raise RuntimeError("Roboter meldet keine Ruhezeit")
+            new = {**current, **changes}
+            if not (_CLOCK.fullmatch(str(new["start"])) and _CLOCK.fullmatch(str(new["end"]))):
+                raise ValueError(f"Ungueltige Ruhezeit {new['start']}-{new['end']}")
+            if new["start"] == new["end"]:
+                raise ValueError("Beginn und Ende der Ruhezeit sind gleich")
+            tasks = self._dnd_tasks()
+            read = ["DND", "DND_START", "DND_END", "DND_TASK"]
+            if tasks is not None:
+                first = tasks[0] if tasks else {"id": 1, "wk": 127, "ss": 0}
+                first = {**first, "en": bool(new["enabled"]), "st": new["start"], "et": new["end"]}
+                await self.change("DND_TASK", json.dumps([first, *tasks[1:]], separators=(",", ":")), read)
+                return
+            for key, prop in (("enabled", "DND"), ("start", "DND_START"), ("end", "DND_END")):
+                if key in changes:
+                    await self.change(prop, new[key], read)
+
     def has_wash_base(self) -> bool:
         """Station mit Moppwaesche (nur solche Geraete melden ihren Status)."""
         return self.get("SELF_WASH_BASE_STATUS") is not None
@@ -566,18 +629,15 @@ class Device:
         value = (_switch_settings(self.get("AUTO_SWITCH_SETTINGS")) or {}).get(name)
         return value if isinstance(value, int) else None
 
-    async def set_switch_setting(self, name: str, value: int) -> Any:
-        payload = json.dumps({"k": name, "v": value}, separators=(",", ":"))
-        result = await self.set_property("AUTO_SWITCH_SETTINGS", payload)
-        await self.get_properties(["AUTO_SWITCH_SETTINGS"])
-        return result
+    async def set_switch_setting(self, name: str, value: int) -> None:
+        await self.change("AUTO_SWITCH_SETTINGS", json.dumps({"k": name, "v": value}, separators=(",", ":")))
 
     def cleangenius(self) -> int | None:
         """CleanGenius (``SmartHost``): 0 aus, 1 Routine, 2 gruendlich; None = unbekannt."""
         return self.switch_setting("SmartHost")
 
-    async def set_cleangenius(self, level: int) -> Any:
-        return await self.set_switch_setting("SmartHost", level)
+    async def set_cleangenius(self, level: int) -> None:
+        await self.set_switch_setting("SmartHost", level)
 
     async def set_cleaning_mode(self, mode: int) -> Any:
         """Reinigungsart setzen; Waschintervall und Moppfeuchte bleiben erhalten.
