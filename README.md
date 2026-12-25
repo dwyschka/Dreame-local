@@ -35,7 +35,7 @@ schlanken MQTT-Discovery-Modus ohne HACS.
 | Modus | Was du bekommst | Voraussetzung |
 |---|---|---|
 | **B – Dreame-API (empfohlen)** | Die bestehende **Tasshack-Integration** + Karten-Cards laufen unverändert gegen den lokalen Server. Home Assistant ersetzt die Dreame-App. | DNS-Rewrite für `eu.iot.dreame.tech` **und** `*.mt…` |
-| **C – Valetudo-MQTT** (`mqtt_mode: valetudo`) | **Valetudo-kompatibles MQTT** inkl. Live-Karte (`ValetudoMap`-PNG), Raum- & Zonenreinigung, Verbrauchsmittel-Reset und Dock-Status — ohne HACS, ohne Tasshack, ohne CA-Bridge. Kompatibel mit Valetudo-Karten-Cards. | Mosquitto + DNS-Rewrite für `*.mt…` |
+| **C – Valetudo-MQTT** (`mqtt_mode: valetudo`) | **Valetudo-kompatibles MQTT** inkl. Live-Karte (`ValetudoMap`-PNG), Raum- & Zonenreinigung, Verbrauchsmittel-Reset und Dock-Status — ohne HACS, ohne Tasshack, ohne CA-Bridge. Karte in HA mit der *Valetudo Map Card*. | Mosquitto + DNS-Rewrite für `*.mt…` |
 | A – MQTT-Discovery (`mqtt_mode: default`) | Eigene, schlanke HA-Entitäten (Vacuum, Sensoren, Selects, Buttons), kein HACS nötig | Mosquitto + DNS-Rewrite für `*.mt…` |
 
 A und C schließen sich aus (`mqtt_mode`). B läuft auch zusammen mit A oder C,
@@ -325,11 +325,23 @@ Tasshack-Integration und ohne `dreame_local_ca`-Bridge:
   PNG mit eingebettetem `zTXt`-Chunk `ValetudoMap` v2) + Raumliste als
   `sensor.valetudo_<id>_map_segments` (`MapData/segments`)
 - **Raum- und Zonenreinigung** über `MapSegmentationCapability/clean/set` und
-  `ZoneCleaningCapability/start/set` (kompatibel mit *Valetudo Map Card* und
-  *Xiaomi Vacuum Map Card* im Valetudo-Modus)
+  `ZoneCleaningCapability/start/set`
 - **Steuerung & Status**: `vacuum`, `dock_status`, `status_flag`, `error`,
   `battery_level`, `fan`/`water`/`mode`-Selects, `carpet_mode`/`lock_keys`-Schalter,
   Statistiken (cm²/s) sowie Verbrauchsmittel (min) inkl. Reset-Buttons
+
+**Karten-Cards:** Die *Valetudo Map Card* (HACS) zeichnet Räume, Wände und
+Fahrspur direkt aus dem Kamerabild. Sie zeigt nur an, Räume antippen geht damit
+nicht:
+
+```yaml
+type: custom:valetudo-map-card
+vacuum: valetudo_<id>
+```
+
+Die *Xiaomi Vacuum Map Card* verwendet für Räume und Zonen dasselbe Befehlsformat,
+ist mit Modus C aber **nicht getestet**. Räume und Kalibrierung müssen dort von Hand
+eingetragen werden, und das reine Kamerabild zeigt weder Roboter noch Spur.
 
 **CleanGenius** bestimmt Reinigungsart, Saugstufe und Wassermenge selbst, solange
 es an ist. Wer den `mode`-Select umstellt, schaltet CleanGenius deshalb ab; zurück
@@ -788,6 +800,12 @@ Set `mqtt_host` to the Mosquitto host, configure `mqtt_username`/
   (`MapSegmentationCapability`, `ZoneCleaningCapability`), dock status,
   statistics and consumable reset buttons — no HACS, no Tasshack integration,
   and no CA bridge required.
+
+**Map cards:** the *Valetudo Map Card* (HACS, `vacuum: valetudo_<id>`) draws rooms,
+walls and the path straight from the camera image; it is display-only. The *Xiaomi
+Vacuum Map Card* uses the same command format for rooms and zones but is **untested**
+with Mode C: rooms and calibration have to be entered by hand, and the plain camera
+image shows neither the robot nor its path.
 
 While CleanGenius is on it decides mode, suction and water itself. Changing the
 `mode` select therefore turns CleanGenius off; `select.valetudo_<id>_cleangenius`
