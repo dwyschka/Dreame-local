@@ -30,15 +30,17 @@ schlanken MQTT-Discovery-Modus ohne HACS.
 
 ---
 
-## 2. Zwei Betriebsmodi
+## 2. Drei Betriebsmodi
 
 | Modus | Was du bekommst | Voraussetzung |
 |---|---|---|
 | **B – Dreame-API (empfohlen)** | Die bestehende **Tasshack-Integration** + Karten-Cards laufen unverändert gegen den lokalen Server. Home Assistant ersetzt die Dreame-App. | DNS-Rewrite für `eu.iot.dreame.tech` **und** `*.mt…` |
-| A – MQTT-Discovery | Eigene, schlanke HA-Entitäten (Vacuum, Sensoren, Selects, Buttons), kein HACS nötig | Nur DNS-Rewrite für `*.mt…` |
+| **C – Valetudo-MQTT** (`mqtt_mode: valetudo`) | **Valetudo-kompatibles MQTT** inkl. Live-Karte (`ValetudoMap`-PNG), Raum- & Zonenreinigung, Verbrauchsmittel-Reset und Dock-Status — ohne HACS, ohne Tasshack, ohne CA-Bridge. Karte in HA mit der *Valetudo Map Card*. | Mosquitto + DNS-Rewrite für `*.mt…` |
+| A – MQTT-Discovery (`mqtt_mode: default`) | Eigene, schlanke HA-Entitäten (Vacuum, Sensoren, Selects, Buttons), kein HACS nötig | Mosquitto + DNS-Rewrite für `*.mt…` |
 
-Beides gleichzeitig geht, erzeugt aber doppelte Entitäten. Empfehlung:
-**B**. Die komplette Anleitung inkl. Dashboard-Cards steht in
+A und C schließen sich aus (`mqtt_mode`). B läuft auch zusammen mit A oder C,
+erzeugt dann aber doppelte Entitäten. Empfehlung: **B**. Die komplette Anleitung
+inkl. Dashboard-Cards steht in
 [`docs/HA-ALS-APP.md`](docs/HA-ALS-APP.md).
 
 ### Modus B: Tasshack-Integration lokal
@@ -211,6 +213,10 @@ in `certifi` liegen.
    mqtt_port: 1883
    mqtt_username: ""
    mqtt_password: ""
+   mqtt_mode: "default"                  # "default" = Modus A, "valetudo" = Modus C (Valetudo-MQTT + Karte)
+   valetudo_topic_prefix: "valetudo"     # nur fuer mqtt_mode: valetudo
+   valetudo_identifier: ""               # leer = aus device_name abgeleitet
+   valetudo_language: "de"               # Sprache fuer Dreame-Standard-Raumtypen (de|en)
    discovery_prefix: "homeassistant"
    lan_ip: "10.10.48.10"                 # IP des HA-Hosts (BindDomain + Upload-URLs)
    upload_host: ""                       # optional: Hostname statt lan_ip, z. B. eu.iot.dreame.tech
@@ -307,6 +313,46 @@ dig +short 10000.mt.eu.iot.dreame.tech @10.10.48.3
 | Saugstufe / Wassermenge / Modus | `select` | direkt schaltbar |
 | Finden / Absaugen / Mopp waschen | `button` | Aktionen |
 | `props` (Attribut am Vacuum) | Attribute | alle nicht-leeren Properties |
+
+### Modus C: Valetudo-kompatibles MQTT (`mqtt_mode: valetudo`)
+
+Mit `mqtt_host` (z. B. `core-mosquitto`) und `mqtt_mode: valetudo` spricht das
+Add-on das offene **Valetudo-MQTT-Protokoll** unter
+`<valetudo_topic_prefix>/<valetudo_identifier>/...` — ohne HACS, ohne
+Tasshack-Integration und ohne `dreame_local_ca`-Bridge:
+
+- **Live-Karte** als `camera.valetudo_<id>_map_data` (`MapData/map-data-hass`,
+  PNG mit eingebettetem `zTXt`-Chunk `ValetudoMap` v2) + Raumliste als
+  `sensor.valetudo_<id>_map_segments` (`MapData/segments`)
+- **Raum- und Zonenreinigung** über `MapSegmentationCapability/clean/set` und
+  `ZoneCleaningCapability/start/set`
+- **Steuerung & Status**: `vacuum`, `dock_status`, `status_flag`, `error`,
+  `battery_level`, `fan`/`water`/`mode`-Selects, `carpet_mode`/`lock_keys`-Schalter,
+  Statistiken (cm²/s) sowie Verbrauchsmittel (min) inkl. Reset-Buttons
+
+**Karten-Cards:** Die *Valetudo Map Card* (HACS) zeichnet Räume, Wände und
+Fahrspur direkt aus dem Kamerabild. Sie zeigt nur an, Räume antippen geht damit
+nicht:
+
+```yaml
+type: custom:valetudo-map-card
+vacuum: valetudo_<id>
+```
+
+Die *Xiaomi Vacuum Map Card* verwendet für Räume und Zonen dasselbe Befehlsformat,
+ist mit Modus C aber **nicht getestet**. Räume und Kalibrierung müssen dort von Hand
+eingetragen werden, und das reine Kamerabild zeigt weder Roboter noch Spur.
+
+**CleanGenius** bestimmt Reinigungsart, Saugstufe und Wassermenge selbst, solange
+es an ist. Wer den `mode`-Select umstellt, schaltet CleanGenius deshalb ab; zurück
+geht es über `select.valetudo_<id>_cleangenius`.
+
+`<id>` ist `valetudo_identifier` in Kleinbuchstaben. Die Entity-IDs gelten für neu
+angelegte Entitäten ab Home Assistant 2025.10; bereits vorhandene behalten ihren Namen.
+
+> Für die Karte reicht `lan_ip` (Upload-Port `19980`/`8443`); die
+> API-Emulation auf Port `13267` und `eu.iot.dreame.tech`-DNS-Rewrites werden
+> im Modus C nicht benötigt.
 
 ---
 
@@ -740,13 +786,37 @@ POST http://<HA-IP>:8099/api/command   {"action":"start"}
 - This is not an official Dreame product. Use it at your own risk and only with
   your own robot.
 
-### 11. Optional Mode A (MQTT discovery)
+### 11. Optional Mode A (MQTT discovery) & Mode C (Valetudo MQTT)
 
 Set `mqtt_host` to the Mosquitto host, configure `mqtt_username`/
-`mqtt_password`, and keep `discovery_prefix: homeassistant`. The add-on then
-publishes a vacuum, sensors, selects and buttons directly through MQTT
-discovery. No HACS integration is required. Do not run Mode A and Mode B at the
-same time unless you want duplicate entities.
+`mqtt_password`, and keep `discovery_prefix: homeassistant`.
+
+- **`mqtt_mode: default` (Mode A):** publishes slim `dreame_local` vacuum,
+  sensors, selects and buttons via MQTT discovery. No HACS integration required.
+- **`mqtt_mode: valetudo` (Mode C):** publishes the open **Valetudo MQTT**
+  schema under `<valetudo_topic_prefix>/<valetudo_identifier>/...`, including
+  the live map camera (`MapData/map-data-hass` PNG with `zTXt` `ValetudoMap`),
+  room segments (`MapData/segments`), room & zone cleaning
+  (`MapSegmentationCapability`, `ZoneCleaningCapability`), dock status,
+  statistics and consumable reset buttons — no HACS, no Tasshack integration,
+  and no CA bridge required.
+
+**Map cards:** the *Valetudo Map Card* (HACS, `vacuum: valetudo_<id>`) draws rooms,
+walls and the path straight from the camera image; it is display-only. The *Xiaomi
+Vacuum Map Card* uses the same command format for rooms and zones but is **untested**
+with Mode C: rooms and calibration have to be entered by hand, and the plain camera
+image shows neither the robot nor its path.
+
+While CleanGenius is on it decides mode, suction and water itself. Changing the
+`mode` select therefore turns CleanGenius off; `select.valetudo_<id>_cleangenius`
+turns it back on.
+
+Entity IDs are `<domain>.valetudo_<id>_...` (`<id>` = `valetudo_identifier` in
+lower case) for newly created entities on Home Assistant 2025.10 or later; existing
+entities keep their name.
+
+Modes A and C exclude each other (`mqtt_mode`). Do not run either together with
+Mode B unless you want duplicate entities.
 
 ### 12. Development without Home Assistant
 

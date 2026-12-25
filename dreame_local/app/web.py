@@ -1015,6 +1015,7 @@ class Web:
                 return web.json_response({"ok": False, "error": str(result), "result": result})
             if action == "rename":
                 self._save_room_name(rid, name)
+                await self.dev._notify()
             return web.json_response({"ok": True, "result": result})
         except Exception as exc:
             log.warning("Raum-Aktion fehlgeschlagen: %s", exc)

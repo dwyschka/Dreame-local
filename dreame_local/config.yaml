@@ -1,5 +1,5 @@
 name: Dreame Local Cloud
-version: "0.9.13"
+version: "0.10.0"
 slug: dreame_local_cloud
 description: Ersetzt die Dreame-Cloud lokal (MQTT/TLS) und bindet den Roboter per MQTT-Discovery in Home Assistant ein.
 url: https://github.com/dwyschka/Dreame-local
@@ -35,6 +35,10 @@ options:
   mqtt_port: 1883
   mqtt_username: ""
   mqtt_password: ""
+  mqtt_mode: default
+  valetudo_topic_prefix: valetudo
+  valetudo_identifier: ""
+  valetudo_language: de
   discovery_prefix: homeassistant
   lan_ip: ""
   upload_host: ""
@@ -59,6 +63,10 @@ schema:
   mqtt_port: port
   mqtt_username: str
   mqtt_password: password
+  mqtt_mode: list(default|valetudo)?
+  valetudo_topic_prefix: str?
+  valetudo_identifier: str?
+  valetudo_language: list(de|en)?
   discovery_prefix: str
   lan_ip: str
   upload_host: str

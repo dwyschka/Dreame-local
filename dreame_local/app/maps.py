@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import zlib
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,35 @@ def decode_frame(text: str) -> bytes:
     if len(raw) < HEADER:
         raise ValueError("Kartenframe zu kurz")
     return raw
+
+
+PATH_TOKEN = re.compile(r"([MWSLl])(-?\d+),(-?\d+)")
+
+
+def trim_path(path: str, max_chars: int) -> str:
+    """Spur auf die neuesten Punkte kuerzen, ohne sie zu verschieben.
+
+    ``L`` ist relativ zum vorherigen Punkt. Wer nur vorne abschneidet, verliert
+    den absoluten Startpunkt, und der Rest der Spur rutscht an den Ursprung.
+    Deshalb beginnt die gekuerzte Spur mit der absoluten Position (und der
+    Reinigungsart) an der Schnittstelle.
+    """
+    if len(path) <= max_chars:
+        return path
+    cut = len(path) - max_chars + 16  # Platz fuer den neuen Startpunkt
+    x = y = 0
+    operator = "S"
+    for match in PATH_TOKEN.finditer(path):
+        if match.start() >= cut:
+            return f"{operator}{x},{y}{path[match.start():]}"
+        if match.group(1) == "L":
+            x += int(match.group(2))
+            y += int(match.group(3))
+        else:
+            x, y = int(match.group(2)), int(match.group(3))
+            if match.group(1) in "MWS":
+                operator = match.group(1)
+    return f"{operator}{x},{y}"
 
 
 def frame_map_id(raw: bytes) -> int:
