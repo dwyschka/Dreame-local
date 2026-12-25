@@ -376,6 +376,26 @@ class ValetudoBridgeTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.02)
         self.assertEqual(self.sent[0][1][0]["value"], '{"k":"SmartHost","v":2}')
 
+    async def test_a_single_changed_switch_setting_keeps_the_others(self):
+        # A push with only the changed entry must not hide that CleanGenius is on
+        async def push(value):
+            params = [{"siid": 4, "piid": 50, "value": value}]
+            await self.dev.on_message(
+                "/status/x/", json.dumps({"data": {"method": "properties_changed", "params": params}}).encode()
+            )
+
+        await push('[{"k":"AutoDry","v":1},{"k":"SmartHost","v":2}]')
+        await push('{"k":"AutoDry","v":0}')
+        self.assertEqual(self.dev.cleangenius(), 2)
+        self.assertEqual(json.loads(self.dev.props["4.50"]), [{"k": "AutoDry", "v": 0}, {"k": "SmartHost", "v": 2}])
+
+        await push('[{"k":"SmartHost","v":0},{"k":"New","v":1}]')
+        self.assertEqual(self.dev.cleangenius(), 0)
+        self.assertEqual({e["k"]: e["v"] for e in json.loads(self.dev.props["4.50"])}, {"AutoDry": 0, "SmartHost": 0, "New": 1})
+
+        await push("kaputt")
+        self.assertIsNone(self.dev.cleangenius())
+
     async def test_start_after_a_pause_keeps_the_path(self):
         start = "valetudo/DreameOG/BasicControlCapability/operation/set"
         for paused in ({"2.1": 3}, {"2.1": 13, "4.17": 1}):  # PAUSED; docked with an unfinished run

@@ -110,6 +110,33 @@ POLL_PROPS = [
 ]
 
 
+_SWITCH_SETTINGS_KEY = "{siid}.{piid}".format(**PROPS["AUTO_SWITCH_SETTINGS"])
+
+
+def _switch_settings(raw: Any) -> dict[str, Any] | None:
+    """AUTO_SWITCH_SETTINGS (Liste oder einzelner Eintrag) als {Name: Wert}."""
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return None
+    items = data if isinstance(data, list) else [data]
+    found = {i["k"]: i.get("v") for i in items if isinstance(i, dict) and isinstance(i.get("k"), str)}
+    return found or None
+
+
+def _merge_switch_settings(old: Any, new: Any) -> Any:
+    """Der Roboter meldet die ganze Liste oder nur den geaenderten Eintrag.
+
+    Ein einzelner Eintrag darf die uebrigen nicht verdraengen, sonst gilt zum
+    Beispiel CleanGenius bis zur naechsten Abfrage als unbekannt.
+    """
+    before, changed = _switch_settings(old), _switch_settings(new)
+    if not before or not changed:
+        return new
+    merged = [{"k": k, "v": v} for k, v in {**before, **changed}.items()]
+    return json.dumps(merged, separators=(",", ":"))
+
+
 class Device:
     def __init__(
         self,
@@ -259,8 +286,7 @@ class Device:
                     key = f"{p['siid']}.{p['piid']}"
                 except Exception:
                     continue
-                if self.props.get(key) != p.get("value"):
-                    self.props[key] = p.get("value")
+                if self._store(key, p.get("value")):
                     changed = True
         elif method == "props" and isinstance(params, dict):
             self.extra.update(params)
@@ -279,6 +305,15 @@ class Device:
             changed = True
         if changed:
             await self._notify()
+
+    def _store(self, key: str, value: Any) -> bool:
+        """Gemeldeten Wert uebernehmen; True, wenn er sich geaendert hat."""
+        if key == _SWITCH_SETTINGS_KEY:
+            value = _merge_switch_settings(self.props.get(key), value)
+        if self.props.get(key) == value:
+            return False
+        self.props[key] = value
+        return True
 
     def record_event(self, params: dict[str, Any]) -> None:
         """Store a robot event like the cloud does, for /iotstatus/history."""
@@ -345,8 +380,7 @@ class Device:
                 if (isinstance(item, dict) and item.get("code") == 0
                         and "siid" in item and "piid" in item and "value" in item):
                     key = f"{item['siid']}.{item['piid']}"
-                    if self.props.get(key) != item["value"]:
-                        self.props[key] = item["value"]
+                    if self._store(key, item["value"]):
                         changed = True
                     # A get reply updates our cache but is not a robot status
                     # push. HACS subscribes only to /status/, not /recv/.
@@ -527,24 +561,23 @@ class Device:
             return _WASH_BASE_MODES.get(value & 0xFF)
         return value if value in MODE_NAMES else None
 
-    def cleangenius(self) -> int | None:
-        """CleanGenius (``SmartHost``): 0 aus, 1 Routine, 2 gruendlich; None = unbekannt."""
-        raw = self.get("AUTO_SWITCH_SETTINGS")
-        try:
-            data = json.loads(raw) if isinstance(raw, str) else raw
-        except ValueError:
-            return None
-        # Der Roboter meldet die ganze Liste oder nur den geaenderten Eintrag.
-        for item in data if isinstance(data, list) else [data]:
-            if isinstance(item, dict) and item.get("k") == "SmartHost" and isinstance(item.get("v"), int):
-                return item["v"]
-        return None
+    def switch_setting(self, name: str) -> int | None:
+        """Ein Eintrag aus AUTO_SWITCH_SETTINGS; None = unbekannt."""
+        value = (_switch_settings(self.get("AUTO_SWITCH_SETTINGS")) or {}).get(name)
+        return value if isinstance(value, int) else None
 
-    async def set_cleangenius(self, level: int) -> Any:
-        value = json.dumps({"k": "SmartHost", "v": level}, separators=(",", ":"))
-        result = await self.set_property("AUTO_SWITCH_SETTINGS", value)
+    async def set_switch_setting(self, name: str, value: int) -> Any:
+        payload = json.dumps({"k": name, "v": value}, separators=(",", ":"))
+        result = await self.set_property("AUTO_SWITCH_SETTINGS", payload)
         await self.get_properties(["AUTO_SWITCH_SETTINGS"])
         return result
+
+    def cleangenius(self) -> int | None:
+        """CleanGenius (``SmartHost``): 0 aus, 1 Routine, 2 gruendlich; None = unbekannt."""
+        return self.switch_setting("SmartHost")
+
+    async def set_cleangenius(self, level: int) -> Any:
+        return await self.set_switch_setting("SmartHost", level)
 
     async def set_cleaning_mode(self, mode: int) -> Any:
         """Reinigungsart setzen; Waschintervall und Moppfeuchte bleiben erhalten.
