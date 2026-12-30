@@ -15,6 +15,7 @@ from typing import Any
 from aiohttp import web
 
 import events
+import i18n
 from camera import register_camera
 from device import Device, MODE, SUCTION, WATER, upload_root
 from maps import load_map_list
@@ -23,7 +24,7 @@ from paths import safe_path
 log = logging.getLogger("web")
 
 PAGE = """<!doctype html>
-<html lang="de"><head><meta charset="utf-8">
+<html lang="{{lang}}"><head><meta charset="utf-8">
 <meta http-equiv="cache-control" content="no-store">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Dreame Local</title>
@@ -43,30 +44,31 @@ input,select,textarea{font:inherit;padding:8px;border-radius:8px;border:1px soli
 .off{color:#e55}.on{color:#3c5}
 </style></head><body>
 <h1>Dreame Local Cloud <small id="ver" style="font-size:.7rem;opacity:.6"></small></h1>
-<div class="card"><span class="k">Verbindung</span><div class="v" id="conn">…</div>
+<div class="card"><span class="k">{{connection}}</span><div class="v" id="conn">…</div>
 <div class="k" id="clients" style="margin-top:6px;text-transform:none;letter-spacing:0"></div></div>
 <div class="grid" id="cards" style="margin-top:8px"></div>
 <div class="row">
   <button data-cmd="start">Start</button>
   <button data-cmd="pause">Pause</button>
   <button data-cmd="stop">Stop</button>
-  <button data-cmd="return_to_base">Zur Basis</button>
-  <button data-cmd="locate">Finden</button>
+  <button data-cmd="return_to_base">{{to_base}}</button>
+  <button data-cmd="locate">{{locate}}</button>
 </div>
 <div class="row">
-  <select id="suction"><option value="">Saugstufe…</option><option>quiet</option><option>standard</option><option>strong</option><option>turbo</option></select>
-  <select id="water"><option value="">Wassermenge…</option><option>low</option><option>medium</option><option>high</option></select>
-  <select id="mode"><option value="">Modus…</option><option>sweeping</option><option>mopping</option><option>sweeping_and_mopping</option></select>
+  <select id="suction"><option value="">{{suction_sel}}</option><option>quiet</option><option>standard</option><option>strong</option><option>turbo</option></select>
+  <select id="water"><option value="">{{water_sel}}</option><option>low</option><option>medium</option><option>high</option></select>
+  <select id="mode"><option value="">{{mode_sel}}</option><option>sweeping</option><option>mopping</option><option>sweeping_and_mopping</option></select>
 </div>
-<div class="row"><button id="refresh">Aktualisieren</button>
-<button id="mapreq">Karte anfordern</button>
-<button id="mapcheck">Karte prüfen</button>
-<a href="rooms" style="align-self:center">Karte &amp; Räume →</a>
-<a href="camera" style="align-self:center">Kamera →</a></div>
+<div class="row"><button id="refresh">{{refresh}}</button>
+<button id="mapreq">{{request_map}}</button>
+<button id="mapcheck">{{check_map}}</button>
+<a href="rooms" style="align-self:center">{{map_rooms}} →</a>
+<a href="camera" style="align-self:center">{{camera}} →</a></div>
 <pre id="log"></pre>
-<h3 style="font-size:1rem">Diagnose</h3>
+<h3 style="font-size:1rem">{{diagnostics}}</h3>
 <pre id="diag">…</pre>
 <script>
+const T=__I18N__;
 async function j(p, opt){ const r = await fetch(p, opt); return r.json(); }
 function card(k,v){ return `<div class="card"><div class="k">${k}</div><div class="v">${v??'–'}</div></div>`; }
 async function tick(){
@@ -74,19 +76,19 @@ async function tick(){
     const s = await j('api/state?t=' + Date.now());
     document.getElementById('ver').textContent = s.version ? 'v' + s.version : '';
     document.getElementById('conn').innerHTML = s.online ? '<span class="on">online</span>' : '<span class="off">offline</span>';
-    document.getElementById('clients').textContent = (s.clients || []).map(c => c.client_id).join(', ') || 'keine MQTT-Clients';
+    document.getElementById('clients').textContent = (s.clients || []).map(c => c.client_id).join(', ') || T.no_clients;
     document.getElementById('cards').innerHTML = [
-      card('Akku', s.battery!=null ? s.battery+' %' : null),
-      card('Status', s.state), card('Fehler', s.error||'–'),
-      card('Fläche', s.cleaned_area), card('Zeit', s.cleaning_time!=null ? s.cleaning_time+' min' : null),
-      card('Saugen', s.suction), card('Wasser', s.water), card('Modus', s.mode),
+      card(T.battery, s.battery!=null ? s.battery+' %' : null),
+      card(T.status, s.state), card(T.error, s.error||'–'),
+      card(T.area, s.cleaned_area), card(T.time, s.cleaning_time!=null ? s.cleaning_time+' min' : null),
+      card(T.suction, s.suction), card(T.water, s.water), card(T.mode, s.mode),
       card('Firmware', s.ver)
     ].join('');
     if(s.suction) document.getElementById('suction').value = s.suction;
     if(s.water) document.getElementById('water').value = s.water;
     if(s.mode) document.getElementById('mode').value = s.mode;
     document.getElementById('log').textContent = JSON.stringify(s.props,null,1).slice(0,4000);
-  } catch(e){ document.getElementById('conn').textContent = 'Add-on nicht erreichbar'; }
+  } catch(e){ document.getElementById('conn').textContent = T.unreachable; }
 }
 document.querySelectorAll('button[data-cmd]').forEach(b=>b.onclick=async()=>{
   await j('api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:b.dataset.cmd})});
@@ -119,13 +121,13 @@ async function diag(){
       const {ts,kind,...rest}=e; lines.push(`  ${ts} ${kind} ${JSON.stringify(rest).slice(0,220)}`);
     });
     document.getElementById('diag').textContent=lines.join('\\n');
-  }catch(e){ document.getElementById('diag').textContent='Diagnose nicht verfügbar'; }
+  }catch(e){ document.getElementById('diag').textContent=T.diag_unavailable; }
 }
 document.getElementById('mapcheck').onclick=async()=>{
   try {
     const r=await j('api/mapcheck');
     document.getElementById('diag').textContent=JSON.stringify(r,null,2);
-  }catch(e){ document.getElementById('diag').textContent='Kartenprüfung fehlgeschlagen'; }
+  }catch(e){ document.getElementById('diag').textContent=T.mapcheck_failed; }
 };
 document.getElementById('refresh').onclick=()=>{tick();diag();};
 diag(); setInterval(diag, 5000);
@@ -134,10 +136,10 @@ tick(); setInterval(tick, 3000);
 
 
 ROOMS_PAGE = """<!doctype html>
-<html lang="de"><head><meta charset="utf-8">
+<html lang="{{lang}}"><head><meta charset="utf-8">
 <meta http-equiv="cache-control" content="no-store">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Karte &amp; Räume – Dreame Local</title>
+<title>{{map_rooms}} – Dreame Local</title>
 <style>
 :root{color-scheme:light dark}
 body{font:14px/1.4 system-ui,sans-serif;margin:0;padding:16px;max-width:1200px}
@@ -162,53 +164,54 @@ small{opacity:.7}
 #hint{min-height:2.5em;opacity:.8}
 #zonehint{min-height:2.5em;opacity:.8;margin-top:6px}
 </style></head><body>
-<h1>Karte &amp; Räume <small id="mapid"></small></h1>
-<a href="./">← Zurück</a>
+<h1>{{map_rooms}} <small id="mapid"></small></h1>
+<a href="./">← {{back}}</a>
 <div class="editor">
   <div class="mapwrap">
-    <img id="mapimg" alt="Karte">
+    <img id="mapimg" alt="{{map}}">
     <svg id="overlay" preserveAspectRatio="none"></svg>
   </div>
   <div class="panel">
-    <div class="card" id="floorcard" hidden><div class="k">Etage</div><select id="floor" style="font:inherit;padding:6px;width:100%"></select></div>
-    <div class="card"><div class="k">Status</div><div id="status">lade …</div></div>
-    <div class="card"><div class="k">Räume</div><div id="roomlist"></div></div>
+    <div class="card" id="floorcard" hidden><div class="k">{{floor}}</div><select id="floor" style="font:inherit;padding:6px;width:100%"></select></div>
+    <div class="card"><div class="k">{{status}}</div><div id="status">{{loading}}</div></div>
+    <div class="card"><div class="k">{{rooms}}</div><div id="roomlist"></div></div>
     <div class="card">
-      <div class="k">Zonen</div>
+      <div class="k">{{zones}}</div>
       <div class="row">
-        <button data-zone="nogo">Sperrzone</button>
-        <button data-zone="nomop">Wisch-Verbot</button>
-        <button data-zone="wall">Virtuelle Wand</button>
-        <button data-zone="clean">Reinigungszone</button>
+        <button data-zone="nogo">{{nogo}}</button>
+        <button data-zone="nomop">{{nomop}}</button>
+        <button data-zone="wall">{{wall}}</button>
+        <button data-zone="clean">{{cleanzone}}</button>
       </div>
       <div class="row">
-        <button id="zoneSave">Zonen speichern</button>
-        <button id="zoneClean" disabled>Bereich reinigen</button>
-        <button id="zoneClear">Alle Zonen löschen</button>
+        <button id="zoneSave">{{save_zones}}</button>
+        <button id="zoneClean" disabled>{{clean_area}}</button>
+        <button id="zoneClear">{{clear_zones}}</button>
       </div>
       <div id="zonehint"></div>
     </div>
     <div class="card">
-      <div class="k">Aktionen</div>
-      <button id="rename" disabled>Umbenennen</button>
-      <button id="merge" disabled>Zusammenführen</button>
-      <button id="split" disabled>Teilen</button>
-      <button id="clean" disabled>Räume reinigen</button>
-      <button id="reload">Aktualisieren</button>
+      <div class="k">{{actions}}</div>
+      <button id="rename" disabled>{{rename}}</button>
+      <button id="merge" disabled>{{merge}}</button>
+      <button id="split" disabled>{{split}}</button>
+      <button id="clean" disabled>{{clean_rooms}}</button>
+      <button id="reload">{{refresh}}</button>
       <div class="row" style="margin-top:8px">
-        <button id="request">Karte anfordern</button>
-        <button id="backup">Karte sichern</button>
-        <button id="fastmap">Schnellkartierung</button>
+        <button id="request">{{request_map}}</button>
+        <button id="backup">{{backup_map}}</button>
+        <button id="fastmap">{{fast_map}}</button>
       </div>
       <div id="hint"></div>
     </div>
   </div>
 </div>
 <script>
+const T=__I18N__;
 const palette=['#4c78a8','#f58518','#54a24b','#b279a2','#72b7b2','#e45756','#9d755d','#bab0ac'];
 let data=null, floor='', selected=new Set(), splitMode=false, splitPts=[];
 let zones={line:[],rect:[],mop:[]}, cleanZones=[], zoneMode=null, zonePts=[], zoneExtra={};
-const ZONE_NAMES={nogo:'Sperrzone',nomop:'Wisch-Verbot',wall:'Virtuelle Wand',clean:'Reinigungszone'};
+const ZONE_NAMES={nogo:T.nogo,nomop:T.nomop,wall:T.wall,clean:T.cleanzone};
 const $=id=>document.getElementById(id);
 const img=$('mapimg'), overlay=$('overlay'), statusEl=$('status'), listEl=$('roomlist'), hint=$('hint');
 
@@ -223,7 +226,7 @@ async function load(force){
     const fresh=await j('api/rooms?t='+Date.now()+(wanted?'&map='+wanted:''));
     if(wanted!==floor) return;
     data=fresh;
-    if(!data.ok){statusEl.textContent=data.error||'Keine Kartendaten';return}
+    if(!data.ok){statusEl.textContent=data.error||T.no_map_data;return}
     if(force){
       const z=data.zones||{};
       zones={
@@ -236,13 +239,13 @@ async function load(force){
     }
     const floors=data.floors||[];
     $('floorcard').hidden=floors.length<2;
-    $('floor').replaceChildren(...floors.map(f=>new Option((f.name||('Karte '+f.map_id))+(f.active?' (aktiv)':''),f.map_id,false,f.map_id===data.map_id)));
+    $('floor').replaceChildren(...floors.map(f=>new Option((f.name||(T.map+' '+f.map_id))+(f.active?' ('+T.active+')':''),f.map_id,false,f.map_id===data.map_id)));
     $('mapid').textContent='Map '+data.map_id+' · '+data.width+'×'+data.height;
     img.src='api/map.png?t='+Date.now()+(wanted?'&map='+wanted:'');
     overlay.setAttribute('viewBox',`0 0 ${data.width} ${data.height}`);
-    statusEl.textContent=(data.rooms||[]).length+' Räume geladen'+(data.active?'':' – nur Ansicht, Roboter ist auf einer anderen Etage');
+    statusEl.textContent=(data.rooms||[]).length+' '+T.rooms_loaded+(data.active?'':' – '+T.view_only);
     render();
-  }catch(e){statusEl.textContent='Fehler: '+e.message}
+  }catch(e){statusEl.textContent=T.error_prefix+e.message}
 }
 function render(){
   if(!data) return;
@@ -261,7 +264,7 @@ function render(){
     const t=document.createElementNS(NS,'text');
     t.setAttribute('x',(b[0]+b[2])/2); t.setAttribute('y',(b[1]+b[3])/2);
     t.setAttribute('text-anchor','middle'); t.setAttribute('dominant-baseline','middle');
-    t.textContent=r.name||('Raum '+r.id);
+    t.textContent=r.name||(T.room+' '+r.id);
     overlay.appendChild(t);
   }
   if(data.path && data.path.length>1){
@@ -324,7 +327,7 @@ function render(){
   for(const r of data.rooms||[]){
     const div=document.createElement('div');
     div.className='room'+(selected.has(r.id)?' sel':'');
-    div.innerHTML=`<span class="dot" style="background:${r.color||colorFor(r.id)}"></span><span>${r.name||('Raum '+r.id)}</span><small>#${r.id}</small>`;
+    div.innerHTML=`<span class="dot" style="background:${r.color||colorFor(r.id)}"></span><span>${r.name||(T.room+' '+r.id)}</span><small>#${r.id}</small>`;
     div.onclick=()=>toggle(r.id);
     listEl.appendChild(div);
   }
@@ -336,12 +339,12 @@ function render(){
   for(const id of ['zoneSave','zoneClear','backup']) $(id).disabled=!data.active;
   document.querySelectorAll('button[data-zone]').forEach(b=>b.disabled=!data.active);
   if(!data.active) for(const id of ['rename','merge','split','clean','zoneClean']) $(id).disabled=true;
-  $('split').textContent=splitMode?'Teilen abbrechen':'Teilen';
+  $('split').textContent=splitMode?T.split_cancel:T.split;
   document.querySelectorAll('button[data-zone]').forEach(b=>b.classList.toggle('active',b.dataset.zone===zoneMode));
-  hint.textContent=splitMode?'Zwei Punkte auf der Karte anklicken, um den Raum zu teilen.':'Räume anklicken, um sie auszuwählen.';
+  hint.textContent=splitMode?T.split_hint:T.select_hint;
   $('zonehint').textContent=zoneMode
-    ? ZONE_NAMES[zoneMode]+': zwei Punkte auf der Karte anklicken.'
-    : (zones.rect.length+' Sperrzonen, '+zones.mop.length+' Wisch-Verbote, '+zones.line.length+' virtuelle Wände, '+cleanZones.length+' Reinigungszonen');
+    ? ZONE_NAMES[zoneMode]+T.two_points
+    : (zones.rect.length+' '+T.n_nogo+', '+zones.mop.length+' '+T.n_nomop+', '+zones.line.length+' '+T.n_walls+', '+cleanZones.length+' '+T.n_clean);
 }
 function toggle(id){if(selected.has(id))selected.delete(id);else selected.add(id);render()}
 overlay.addEventListener('click',ev=>{
@@ -378,24 +381,24 @@ overlay.addEventListener('click',ev=>{
   render();
 });
 async function post(body){
-  statusEl.textContent='Sende …';
+  statusEl.textContent=T.sending;
   try{
     const r=await j('api/rooms/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({map_id:data&&data.map_id,...body})});
-    statusEl.textContent=r.ok?'Befehl gesendet – Karte wird aktualisiert …':('Fehler: '+(r.error||'unbekannt'));
+    statusEl.textContent=r.ok?T.sent:(T.error_prefix+(r.error||T.unknown));
     setTimeout(load,2500);
-  }catch(e){statusEl.textContent='Fehler: '+e.message}
+  }catch(e){statusEl.textContent=T.error_prefix+e.message}
 }
 $('rename').onclick=()=>{
   if(selected.size!==1) return;
   const id=[...selected][0];
   const r=(data.rooms||[]).find(x=>x.id===id)||{};
-  const name=prompt('Neuer Raumname:',r.name||('Raum '+id));
+  const name=prompt(T.new_name,r.name||(T.room+' '+id));
   if(name!==null&&name.trim()!=='') post({action:'rename',id,name:name.trim()});
 };
 $('merge').onclick=()=>{
   if(selected.size!==2) return;
   const ids=[...selected];
-  if(confirm('Räume '+ids.join(' + ')+' zusammenführen?')) post({action:'merge',ids});
+  if(confirm(T.confirm_merge_a+ids.join(' + ')+T.confirm_merge_b)) post({action:'merge',ids});
 };
 $('split').onclick=()=>{ if(selected.size!==1) return; zoneMode=null; zonePts=[]; splitMode=!splitMode; splitPts=[]; render(); };
 document.querySelectorAll('button[data-zone]').forEach(b=>b.onclick=()=>{
@@ -406,10 +409,10 @@ document.querySelectorAll('button[data-zone]').forEach(b=>b.onclick=()=>{
 $('zoneSave').onclick=()=>post({action:'zones',walls:zones.line,zones:zones.rect,no_mops:zones.mop,extras:zoneExtra});
 $('zoneClean').onclick=()=>{
   if(cleanZones.length===0) return;
-  if(confirm(cleanZones.length+' Reinigungszone(n) jetzt reinigen?')) post({action:'zone_clean',areas:cleanZones});
+  if(confirm(cleanZones.length+T.confirm_zone_b)) post({action:'zone_clean',areas:cleanZones});
 };
 $('zoneClear').onclick=()=>{
-  if(!confirm('Alle gespeicherten Zonen auf der Karte löschen?')) return;
+  if(!confirm(T.confirm_clear)) return;
   zones={line:[],rect:[],mop:[]}; cleanZones=[]; zonePts=[]; zoneMode=null;
   render();
   post({action:'zones',walls:[],zones:[],no_mops:[],extras:zoneExtra});
@@ -417,7 +420,7 @@ $('zoneClear').onclick=()=>{
 $('clean').onclick=()=>{
   if(selected.size===0) return;
   const ids=[...selected];
-  if(confirm('Räume '+ids.join(', ')+' jetzt reinigen?')) post({action:'clean',ids});
+  if(confirm(T.confirm_clean_a+ids.join(', ')+T.confirm_clean_b)) post({action:'clean',ids});
 };
 $('request').onclick=async()=>{
   const frame=JSON.stringify({req_type:1,frame_type:'I',force_type:1,time:Date.now()});
@@ -425,7 +428,7 @@ $('request').onclick=async()=>{
 };
 $('backup').onclick=()=>post({action:'backup_map'});
 $('fastmap').onclick=()=>{
-  if(confirm('Schnellkartierung starten?')) post({action:'fast_map'});
+  if(confirm(T.confirm_fast)) post({action:'fast_map'});
 };
 $('reload').onclick=()=>load(true);
 $('floor').onchange=()=>{floor=$('floor').value;selected.clear();splitMode=false;splitPts=[];zoneMode=null;zonePts=[];load(true);};
@@ -467,6 +470,8 @@ class Web:
         self.port = port
         self.data_dir = data_dir or Path("/data")
         self.opts = opts or {}
+        self.language = self.opts.get("ui_language")
+        self.t = i18n.texts(self.language)
         self.app = web.Application(
             client_max_size=512 * 1024 * 1024,
             middlewares=[ingress_middleware, no_cache],
@@ -498,7 +503,7 @@ class Web:
         log.info("Web-UI auf :%d", self.port)
 
     async def index(self, request: web.Request) -> web.Response:
-        return web.Response(text=PAGE, content_type="text/html")
+        return web.Response(text=i18n.render(PAGE, self.language), content_type="text/html")
 
     async def state(self, request: web.Request) -> web.Response:
         snap = self.dev.snapshot()
@@ -528,7 +533,7 @@ class Web:
     async def ca_pem(self, request: web.Request) -> web.Response:
         ca = self.data_dir / "certs" / "ca.pem"
         if not ca.is_file():
-            return web.Response(status=404, text="CA noch nicht erzeugt")
+            return web.Response(status=404, text=self.t["ca_missing"])
         return web.Response(
             body=ca.read_bytes(),
             content_type="application/x-pem-file",
@@ -562,7 +567,7 @@ class Web:
                 else []
             )
             if not candidates:
-                return web.json_response({"ok": False, "error": "keine Uploads vorhanden"})
+                return web.json_response({"ok": False, "error": self.t["no_uploads"]})
             target = max(candidates, key=lambda p: p.stat().st_mtime)
             name = str(target.relative_to(root))
 
@@ -612,10 +617,7 @@ class Web:
                         result["json_error"] = str(exc)
                 result["ok"] = True
             elif not result["zlib"]:
-                result["error"] = (
-                    "kein zlib-Header – Blob ist vermutlich verschlüsselt "
-                    "oder keine Karte (Magic %s)" % result["magic"]
-                )
+                result["error"] = self.t["not_zlib"] % result["magic"]
         except Exception as exc:
             result["error"] = str(exc)
         return web.json_response(result)
@@ -762,7 +764,7 @@ class Web:
             display_bbox = [b[0], height - 1 - b[3], b[2], height - 1 - b[1]]
             rooms.append({
                 "id": rid,
-                "name": names.get(str(rid)) or f"Raum {rid}",
+                "name": names.get(str(rid)) or f"{self.t['room']} {rid}",
                 "color": palette[(rid - 1) % len(palette)],
                 "bbox": display_bbox,
                 "center": [(display_bbox[0] + display_bbox[2]) / 2, (display_bbox[1] + display_bbox[3]) / 2],
@@ -818,7 +820,7 @@ class Web:
         )
 
     async def rooms_page(self, request: web.Request) -> web.Response:
-        return web.Response(text=ROOMS_PAGE, content_type="text/html")
+        return web.Response(text=i18n.render(ROOMS_PAGE, self.language), content_type="text/html")
 
     @staticmethod
     def _requested_map(request: web.Request) -> int | None:
@@ -829,7 +831,7 @@ class Web:
         requested = self._requested_map(request)
         m = self._load_map(requested)
         if not m:
-            return web.json_response({"ok": False, "error": "keine Kartendaten gefunden"})
+            return web.json_response({"ok": False, "error": self.t["no_map_found"]})
         floors = [{k: f[k] for k in ("map_id", "name", "active")} for f in self._floors()]
         # Roboter, Spur und Aktionen gehoeren immer zur aktiven Etage.
         active = requested is None or any(f["active"] and f["map_id"] == requested for f in floors)
@@ -908,16 +910,16 @@ class Web:
 
             m = self._load_map()
             if not m:
-                return web.json_response({"ok": False, "error": "keine Karte geladen"})
+                return web.json_response({"ok": False, "error": self.t["no_map_loaded"]})
             map_id = int(body.get("map_id") or m["map_id"])
             if map_id != m["map_id"]:
                 # Raum-IDs und Koordinaten gelten nur auf ihrer Etage.
-                raise ValueError("Diese Etage ist gerade nicht aktiv")
+                raise ValueError(self.t["floor_inactive"])
 
             if action == "clean":
                 ids = [int(v) for v in (body.get("ids") or [])]
                 if not ids:
-                    raise ValueError("keine Räume ausgewählt")
+                    raise ValueError(self.t["no_rooms_sel"])
                 fan_value = self.dev.get("SUCTION_LEVEL")
                 fan = int(fan_value if fan_value is not None else 2)
                 water = int(self.dev.get("WATER_VOLUME") or 2)
@@ -947,7 +949,7 @@ class Web:
                     if len(coords) == 4:
                         areas.append(coords)
                 if not areas:
-                    raise ValueError("keine Reinigungszone ausgewählt")
+                    raise ValueError(self.t["no_zone_sel"])
                 payload = {"areas": areas}
                 params = {
                     "did": self.dev.did,
@@ -975,7 +977,7 @@ class Web:
                 rid = int(body.get("id"))
                 name = str(body.get("name") or "").strip()
                 if not name:
-                    raise ValueError("leerer Raumname")
+                    raise ValueError(self.t["empty_name"])
                 payload = {
                     "nsr": {str(rid): {
                         "name": base64.b64encode(name.encode("utf-8")).decode("ascii"),
@@ -987,13 +989,13 @@ class Web:
             elif action == "merge":
                 ids = [int(v) for v in (body.get("ids") or [])]
                 if len(ids) != 2:
-                    raise ValueError("genau zwei Räume auswählen")
+                    raise ValueError(self.t["need_two"])
                 payload = {"msr": ids, "mapid": map_id}
             elif action == "split":
                 rid = int(body.get("id"))
                 line = [int(round(float(v))) for v in (body.get("line") or [])]
                 if len(line) != 4:
-                    raise ValueError("Teilungslinie fehlt")
+                    raise ValueError(self.t["no_split_line"])
                 payload = {"dsrid": line + [rid], "mapid": map_id}
             elif action == "zones":
                 walls = [[int(round(float(v))) for v in wall[:4]] for wall in (body.get("walls") or [])]
@@ -1007,7 +1009,7 @@ class Web:
                             vw[key] = extras[key]
                 payload = {"vw": vw}
             else:
-                raise ValueError("unbekannte Aktion")
+                raise ValueError(self.t["unknown_action"])
             params = {
                 "did": self.dev.did,
                 "siid": 6,
@@ -1048,11 +1050,11 @@ class Web:
             elif "get" in body:
                 res = await self.dev.get_properties(list(body["get"]))
             else:
-                return web.json_response({"ok": False, "error": "action|method|set|get fehlt"}, status=400)
+                return web.json_response({"ok": False, "error": self.t["missing_fields"]}, status=400)
             results = res if isinstance(res, list) else [res]
             failures = [r.get("code") for r in results if isinstance(r, dict) and r.get("code") not in (0, None)]
             if failures:
-                return web.json_response({"ok": False, "error": f"Roboter hat den Befehl abgelehnt (Code {failures[0]})", "result": res})
+                return web.json_response({"ok": False, "error": self.t["rejected"] % failures[0], "result": res})
             return web.json_response({"ok": True, "result": res})
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=500)
@@ -1061,7 +1063,7 @@ class Web:
         name = request.match_info["name"].replace("..", "_")
         target = safe_path(self.data_dir / "uploads", name)
         if target is None:
-            raise web.HTTPBadRequest(text="Ungueltiger Dateiname")
+            raise web.HTTPBadRequest(text=self.t["bad_name"])
         target.parent.mkdir(parents=True, exist_ok=True)
         size = 0
         with target.open("wb") as f:

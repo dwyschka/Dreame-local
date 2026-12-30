@@ -41,6 +41,7 @@ options:
   valetudo_topic_prefix: valetudo
   valetudo_identifier: ""
   valetudo_language: de
+  ui_language: de
   discovery_prefix: homeassistant
   lan_ip: ""
   upload_host: ""
@@ -79,6 +80,7 @@ schema:
   valetudo_topic_prefix: str?
   valetudo_identifier: str?
   valetudo_language: list(de|en)?
+  ui_language: list(de|en|nl)?
   discovery_prefix: str
   lan_ip: str
   upload_host: str
