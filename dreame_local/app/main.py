@@ -54,6 +54,7 @@ def load_options() -> dict:
         "valetudo_topic_prefix",
         "valetudo_identifier",
         "valetudo_language",
+        "ui_language",
         "device_name",
         "lan_ip",
         "upload_host",

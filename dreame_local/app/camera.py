@@ -27,6 +27,7 @@ from urllib import request as urlrequest
 from aiohttp import web
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+import i18n
 from camera_hybrid import AliyunStreamTrigger, RtmpDecryptServer
 from paths import safe_path
 
@@ -158,6 +159,7 @@ def register_camera(
     opts: dict[str, Any] | None = None,
 ) -> CameraController:
     cfg = opts or {}
+    language = cfg.get("ui_language")
     base_dir = Path(str(data_dir)) if data_dir else Path("/data")
     photos_dir = base_dir / "photos"
 
@@ -1002,7 +1004,7 @@ def register_camera(
         return web.Response(status=200, text="ok")
 
     async def camera_view(_request: web.Request) -> web.Response:
-        return web.Response(text=_VIEWER_HTML.replace("{TITLE}", device_name), content_type="text/html")
+        return web.Response(text=i18n.render(_VIEWER_HTML, language).replace("{TITLE}", device_name), content_type="text/html")
 
     app.add_routes(
         [
@@ -1028,9 +1030,9 @@ def register_camera(
     return CameraController(shim=shim, rtmp_enabled=rtmp_enabled)
 
 
-_VIEWER_HTML = """<!doctype html><html lang="de"><head><meta charset="utf-8">
+_VIEWER_HTML = """<!doctype html><html lang="{{lang}}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{TITLE} – Kamera</title>
+<title>{TITLE} – {{camera}}</title>
 <style>body{font-family:system-ui,sans-serif;margin:0;background:#111;color:#eee}
 header{padding:12px 16px;background:#1b1b1b;font-weight:600;display:flex;justify-content:space-between;align-items:center}
 header a{font-size:13px;font-weight:400}
@@ -1047,27 +1049,28 @@ button.rec{background:#d97706;color:#fff}
 .list{margin-top:14px;font-size:13px}
 .list a{color:#6cf;display:block;padding:3px 0}
 a{color:#6cf}</style></head><body>
-<header><span>{TITLE} — Kamera</span><a id="backLink" href="./">← Zurück</a></header><main>
+<header><span>{TITLE} — {{camera}}</span><a id="backLink" href="./">← {{back}}</a></header><main>
 <div class="stage">
   <video id="v" controls autoplay muted playsinline></video>
   <img id="img" class="feed hidden" alt="">
 </div>
 <div class="bar">
-  <button id="liveBtn" onclick="startLive()">Live Start</button>
+  <button id="liveBtn" onclick="startLive()">{{live_start}}</button>
   <button class="stop" onclick="stopAll()">Stop</button>
-  <button class="sec" onclick="startOffline()">Offline-Stream</button>
-  <button class="sec" onclick="takePhoto()">Foto</button>
-  <button id="recBtn" class="rec" onclick="toggleRec()">Aufnahme</button>
+  <button class="sec" onclick="startOffline()">{{offline_stream}}</button>
+  <button class="sec" onclick="takePhoto()">{{photo}}</button>
+  <button id="recBtn" class="rec" onclick="toggleRec()">{{record}}</button>
 </div>
 <div class="meta">
-  <div id="state">Bereit</div>
+  <div id="state">{{ready}}</div>
   <div id="rtspRow">RTSP: <a id="rtsp"></a></div>
   <div>Offline-MJPEG: <a id="mjpeg"></a></div>
-  <div>Offline-Foto: <a id="snap"></a></div>
+  <div>{{offline_photo}}: <a id="snap"></a></div>
 </div>
 <div class="list" id="files"></div>
 <script async src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
 <script>
+const T=__I18N__;
 const BASE=location.pathname.endsWith('/camera/')?'../':'';
 document.getElementById('backLink').href=BASE||'./';
 const v=document.getElementById('v'),img=document.getElementById('img'),st=document.getElementById('state'),recBtn=document.getElementById('recBtn'),files=document.getElementById('files');
@@ -1082,7 +1085,7 @@ function playHls(url){
     hls=new Hls({liveSyncDurationCount:2,liveMaxLatencyDurationCount:4,maxBufferLength:6,lowLatencyMode:false});
     hls.on(Hls.Events.ERROR,(ev,data)=>{
       if(data&&data.fatal){
-        st.textContent='Player-Fehler: '+(data.details||data.type);
+        st.textContent=T.player_error+(data.details||data.type);
         if(data.type===Hls.ErrorTypes.NETWORK_ERROR)hls.startLoad();
         else if(data.type===Hls.ErrorTypes.MEDIA_ERROR)hls.recoverMediaError();
       }
@@ -1095,20 +1098,20 @@ function playHls(url){
 }
 async function startLive(){
   mode='live';
-  st.textContent='Starte Live-Stream...';
+  st.textContent=T.starting_live;
   const r=await fetch(BASE+'api/camera/start',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   const j=await r.json();
   if(j.ok&&j.mediamtx&&j.mediamtx.ready){st.textContent='Live';playHls(j.hls)}
-  else if(j.ok){st.textContent='Warte auf Stream...';setTimeout(()=>playHls(j.hls),1500)}
-  else{st.textContent='Fehler: '+(j.error||'unbekannt')}
+  else if(j.ok){st.textContent=T.waiting_stream;setTimeout(()=>playHls(j.hls),1500)}
+  else{st.textContent=T.error_prefix+(j.error||T.unknown)}
 }
 function startOffline(){
   mode='offline';
-  st.textContent='Offline-Stream (2 fps)...';
+  st.textContent=T.offline_stream+' (2 fps)...';
   showImg(BASE+'api/camera/mjpeg?fps=2&t='+Date.now());
 }
 async function takePhoto(){
-  st.textContent='Foto wird aufgenommen...';
+  st.textContent=T.taking_photo;
   try{
     const r=await fetch(BASE+'api/camera/snapshot.jpg?save=1&t='+Date.now());
     if(!r.ok)throw new Error('HTTP '+r.status);
@@ -1116,36 +1119,36 @@ async function takePhoto(){
     if(lastBlobUrl)URL.revokeObjectURL(lastBlobUrl);
     lastBlobUrl=URL.createObjectURL(blob);
     showImg(lastBlobUrl);
-    st.textContent='Foto gespeichert';
+    st.textContent=T.photo_saved;
     loadFiles();
-  }catch(e){st.textContent='Foto-Fehler: '+e.message}
+  }catch(e){st.textContent=T.photo_error+e.message}
 }
 async function toggleRec(){
   const ep=isRec?'api/camera/record/stop':'api/camera/record/start';
   const payload=isRec?{}:{offline:mode==='offline'};
-  st.textContent=isRec?'Stoppe Aufnahme...':'Starte Aufnahme...';
+  st.textContent=isRec?T.stopping_rec:T.starting_rec;
   const r=await fetch(BASE+ep,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
   const j=await r.json();
   isRec=!!j.recording;
-  recBtn.textContent=isRec?'Aufnahme stoppen':'Aufnahme';
-  st.textContent=isRec?('Aufnahme läuft ('+(j.mode||'')+')'):'Aufnahme gespeichert';
+  recBtn.textContent=isRec?T.record_stop:T.record;
+  st.textContent=isRec?(T.rec_running+(j.mode||'')+')'):T.rec_saved;
   if(!isRec)setTimeout(loadFiles,500);
 }
 async function stopAll(){
   if(hls){hls.destroy();hls=null}
   v.removeAttribute('src');v.load();img.src='';
-  st.textContent='Stoppe...';
+  st.textContent=T.stopping;
   await fetch(BASE+'api/camera/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
-  isRec=false;recBtn.textContent='Aufnahme';
-  st.textContent='Gestoppt';
+  isRec=false;recBtn.textContent=T.record;
+  st.textContent=T.stopped;
   loadFiles();
 }
 async function loadFiles(){
   const r=await fetch(BASE+'api/camera/recordings');const j=await r.json();
-  isRec=!!j.recording;recBtn.textContent=isRec?'Aufnahme stoppen':'Aufnahme';
+  isRec=!!j.recording;recBtn.textContent=isRec?T.record_stop:T.record;
   let h='';
-  if(j.videos&&j.videos.length){h+='<div>Aufnahmen:</div>'+j.videos.slice(0,8).map(x=>`<a href="${BASE}${x.url}" target="_blank">${x.name} (${Math.round(x.size/1024)} KB)</a>`).join('')}
-  if(j.photos&&j.photos.length){h+='<div style="margin-top:8px">Fotos:</div>'+j.photos.slice(0,8).map(x=>`<a href="${BASE}${x.url}" target="_blank">${x.name} (${Math.round(x.size/1024)} KB)</a>`).join('')}
+  if(j.videos&&j.videos.length){h+='<div>'+T.recordings+'</div>'+j.videos.slice(0,8).map(x=>`<a href="${BASE}${x.url}" target="_blank">${x.name} (${Math.round(x.size/1024)} KB)</a>`).join('')}
+  if(j.photos&&j.photos.length){h+='<div style="margin-top:8px">'+T.photos+'</div>'+j.photos.slice(0,8).map(x=>`<a href="${BASE}${x.url}" target="_blank">${x.name} (${Math.round(x.size/1024)} KB)</a>`).join('')}
   files.innerHTML=h;
 }
 async function refresh(){
@@ -1155,8 +1158,8 @@ async function refresh(){
   if(j.rtsp){document.getElementById('rtsp').textContent=j.rtsp;document.getElementById('rtsp').href=j.rtsp;}
   document.getElementById('mjpeg').textContent=j.mjpeg;document.getElementById('mjpeg').href=j.mjpeg;
   document.getElementById('snap').textContent=j.snapshot;document.getElementById('snap').href=j.snapshot;
-  if(!j.configured){st.textContent='Hinweis: camera_pin / camera_oldcode noch nicht konfiguriert';}
-  else{st.textContent=j.mediamtx&&j.mediamtx.ready?('Live ('+Math.round((j.mediamtx.bytesReceived||0)/1024)+' KB)'):'Bereit';}
+  if(!j.configured){st.textContent=T.pin_hint;}
+  else{st.textContent=j.mediamtx&&j.mediamtx.ready?('Live ('+Math.round((j.mediamtx.bytesReceived||0)/1024)+' KB)'):T.ready;}
   if(j.rtmp_enabled&&j.mediamtx&&j.mediamtx.ready&&!hls&&!v.src){mode='live';playHls(j.hls)}
   loadFiles();
 }
