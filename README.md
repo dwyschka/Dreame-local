@@ -331,6 +331,11 @@ Tasshack-Integration und ohne `dreame_local_ca`-Bridge:
   Statistiken (cm²/s) sowie Verbrauchsmittel (min) inkl. Reset-Buttons
 - **Station**: Frisch- und Schmutzwassertank, Staubbeutel und Reinigungsmittel als
   `sensor.valetudo_<id>_<teil>_dock_component` (`ok`, `missing`, `empty`, `full`)
+- **Letzter Befehl**: `sensor.valetudo_<id>_last_command` mit `ok`, `rejected`
+  (abgelehnt oder ungültig) oder `failed` (keine Antwort, nicht verbunden); Befehl,
+  Wert und Grund stehen in den Attributen
+- **Letzte Reinigung**: `sensor.valetudo_<id>_last_cleaning` mit Startzeit, Dauer und
+  Fläche, sobald der Roboter einen Lauf abgeschlossen hat
 - **Einstellungen**: Lautstärke, Hindernisvermeidung, Ruhezeit (an/aus, Beginn, Ende),
   automatische Mopptrocknung und Trocknungsdauer. Ruhezeit und Trocknung bietet
   Valetudo selbst nicht über MQTT an, ihre Topics gibt es nur hier.
@@ -819,7 +824,8 @@ Set `mqtt_host` to the Mosquitto host, configure `mqtt_username`/
   and no CA bridge required. Dock components (water tanks, dust bag, detergent),
   speaker volume, obstacle avoidance, do not disturb and mop drying appear once the
   robot reports them. Valetudo itself has no MQTT topics for do not disturb and mop
-  drying; those are specific to this add-on.
+  drying; those are specific to this add-on. So are `last_command` (`ok`, `rejected`
+  or `failed`, with the reason as an attribute) and `last_cleaning`.
 
 **Map cards:** the *Valetudo Map Card* (HACS, `vacuum: valetudo_<id>`) draws rooms,
 walls and the path straight from the camera image; it is display-only. The *Xiaomi

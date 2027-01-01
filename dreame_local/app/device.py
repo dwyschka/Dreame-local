@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import events
+from cleaning_history import CleaningHistory
 from frames import FrameTracker
 
 EVENT_LOG_FILE = "event_log.json"
@@ -142,6 +143,18 @@ def _merge_switch_settings(old: Any, new: Any) -> Any:
     return json.dumps(merged, separators=(",", ":"))
 
 
+class CommandRejected(RuntimeError):
+    """Der Roboter hat geantwortet, den Befehl aber abgelehnt."""
+
+
+def rejected_code(result: Any) -> Any:
+    """Erster Fehlercode einer Roboter-Antwort; None = angenommen."""
+    for item in result if isinstance(result, list) else [result]:
+        if isinstance(item, dict) and item.get("code") not in (0, None):
+            return item["code"]
+    return None
+
+
 class Device:
     def __init__(
         self,
@@ -204,6 +217,7 @@ class Device:
                     self.event_log = loaded[-EVENT_LOG_MAX:]
         except (OSError, ValueError):
             pass
+        self.history = CleaningHistory(self.data_dir, self.event_log)
 
     # ------------------------------------------------------------------ topics
     @property
@@ -335,6 +349,7 @@ class Device:
         except (KeyError, TypeError, ValueError):
             return
         self.event_log.append(entry)
+        self.history.record(entry)
         del self.event_log[:-EVENT_LOG_MAX]
         try:
             self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -585,10 +600,9 @@ class Device:
 
     async def change(self, prop: str, value: Any, read: list[str] | None = None) -> None:
         """Einstellung schreiben, auf Ablehnung pruefen und den neuen Stand lesen."""
-        result = await self.set_property(prop, value)
-        for item in result if isinstance(result, list) else [result]:
-            if isinstance(item, dict) and item.get("code") not in (0, None):
-                raise RuntimeError(f"Roboter lehnt {prop} ab (Code {item['code']})")
+        code = rejected_code(await self.set_property(prop, value))
+        if code is not None:
+            raise CommandRejected(f"Roboter lehnt {prop} ab (Code {code})")
         await self.get_properties(read or [prop])
 
     def _dnd_tasks(self) -> list[dict[str, Any]] | None:
