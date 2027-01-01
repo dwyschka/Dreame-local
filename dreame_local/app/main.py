@@ -37,6 +37,18 @@ HERE = Path(__file__).resolve().parent
 OPTIONS = Path(os.environ.get("OPTIONS_FILE", "/data/options.json"))
 VERSION = "0.11.0"
 
+# Nach jeder Fahrt laedt der Roboter einige MB Diagnose-Log hoch:
+# ali_dreame/<Jahr>/<Monat>/<Tag>/<uid>/<Datei>
+ROBOT_LOGS = "ali_dreame/20[0-9][0-9]/[01][0-9]/[0-3][0-9]/**/*"
+KEEP_ROBOT_LOGS = 10
+
+
+def prune_robot_logs(root: Path) -> None:
+    """Nur die neuesten Diagnose-Logs behalten; Karten liegen ausserhalb der Datumsordner."""
+    logs = [p for p in root.glob(ROBOT_LOGS) if p.is_file() and p.suffix != ".part"]
+    for path in sorted(logs, key=lambda p: p.stat().st_mtime)[:-KEEP_ROBOT_LOGS]:
+        path.unlink(missing_ok=True)
+
 
 def load_options() -> dict:
     opts: dict = {}
@@ -160,6 +172,7 @@ async def upload_server(
             size = handle_obstacle_upload(device, target, name)
         ulog.info("Upload gespeichert: %s (%d Bytes)", target, size)
         events.add("upload", name=name, size=size)
+        prune_robot_logs(root)
         if on_upload:
             try:
                 on_upload(name)
