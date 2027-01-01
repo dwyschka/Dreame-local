@@ -1,21 +1,27 @@
 """Minimaler MQTT-Broker (TLS) als Cloud-Ersatz fuer Dreame-Roboter.
 
 Unterstuetzt CONNECT, SUBSCRIBE, PUBLISH (QoS 0/1/2), PING, DISCONNECT
-und routet Nachrichten anhand der Topic-Filter. Authentifizierung wird
-bewusst nicht geprueft (der Roboter ist der einzige Client).
+und routet Nachrichten anhand der Topic-Filter. Zugangsdaten kann der
+Broker nicht pruefen; wer ihn erreichen darf, regelt ``access.py``.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 import ssl
 import struct
 from dataclasses import dataclass, field
 
 import events
+from access import ClientFilter
 from typing import Awaitable, Callable
 
 log = logging.getLogger("broker")
+
+# Zeit bis zum CONNECT bzw. fuer den Rest eines angefangenen Pakets
+HANDSHAKE_TIMEOUT = 30.0
+BODY_TIMEOUT = 60.0
 
 PublishCb = Callable[[str, bytes], Awaitable[None]]
 EventCb = Callable[[str, str | None], Awaitable[None]]
@@ -59,6 +65,7 @@ class Session:
     filters: list[str] = field(default_factory=list)
     writer: asyncio.StreamWriter | None = None
     peer: str = ""
+    keepalive: int = 0
     _pid: int = 0
 
     def next_pid(self) -> int:
@@ -77,8 +84,11 @@ class MqttBroker:
         on_disconnect: EventCb | None = None,
         device_ip: str = "",
         transform: Callable[[str, bytes], bytes] | None = None,
+        access: ClientFilter | None = None,
     ) -> None:
         self.port = port
+        self.access = access or ClientFilter()
+        self._server: asyncio.Server | None = None
         self.on_publish = on_publish
         self.on_connect = on_connect
         self.on_disconnect = on_disconnect
@@ -95,23 +105,55 @@ class MqttBroker:
         # Der Roboter schickt kein Client-Zertifikat, wir fragen auch keins ab.
         self.ctx.verify_mode = ssl.CERT_NONE
 
-    async def start(self) -> None:
-        server = await asyncio.start_server(self._handle, "0.0.0.0", self.port, ssl=self.ctx)
+    @property
+    def listening(self) -> bool:
+        return self._server is not None and self._server.is_serving()
+
+    async def listen(self) -> None:
+        """Port oeffnen; OSError, wenn er belegt ist."""
+        self._server = await asyncio.start_server(self._handle, "0.0.0.0", self.port, ssl=self.ctx)
         log.info("MQTT-Broker lauscht auf :%d (TLS)", self.port)
-        async with server:
-            await server.serve_forever()
+
+    async def start(self) -> None:
+        if self._server is None:
+            await self.listen()
+        async with self._server:
+            await self._server.serve_forever()
+
+    @staticmethod
+    def _tcp_keepalive(writer: asyncio.StreamWriter) -> None:
+        """Faengt Clients ohne MQTT-Keepalive ab: das System prueft die Leitung selbst."""
+        sock = writer.get_extra_info("socket")
+        if sock is None:
+            return
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            for name, value in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 15), ("TCP_KEEPCNT", 4)):
+                if hasattr(socket, name):
+                    sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+        except OSError:  # pragma: no cover
+            pass
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer_info = writer.get_extra_info("peername")
         peer = str(peer_info)
         peer_host = str(peer_info[0]) if isinstance(peer_info, tuple) and peer_info else ""
+        if not self.access.check(peer_host, "MQTT-Broker"):
+            writer.close()
+            return
+        self._tcp_keepalive(writer)
         sess = Session(writer=writer, peer=peer)
         log.info("Client verbunden: %s", peer)
+        # MQTT 3.1.1: nach dem 1,5-Fachen des Keepalive ohne Paket gilt die
+        # Verbindung als tot. Ohne das bliebe ein Roboter, der ohne Abmeldung
+        # aus dem WLAN faellt, dauerhaft "online".
+        limit: float | None = HANDSHAKE_TIMEOUT
         try:
             while True:
-                typ, flags, body = await self._read(reader)
+                typ, flags, body = await self._read(reader, limit)
                 if typ == 1:
                     self._connect(sess, body)
+                    limit = sess.keepalive * 1.5 if sess.keepalive else None
                     # Nur der echte Roboter darf sich als device_<did> melden.
                     # Ein Testclient mit denselben Zugangsdaten wuerde sonst
                     # die Session besetzen und echte Uploads verhindern.
@@ -207,6 +249,11 @@ class MqttBroker:
                     await writer.drain()
                 elif typ == 14:  # DISCONNECT
                     break
+        except asyncio.TimeoutError:
+            log.warning("Keine Daten mehr von %s (%s), Verbindung getrennt", sess.client_id or "?", peer)
+            events.add("mqtt_timeout", client_id=sess.client_id, peer=peer)
+            # Gegenstelle antwortet nicht: nicht auf das TLS-Ende warten
+            writer.transport.abort()
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         except Exception:  # pragma: no cover
@@ -225,8 +272,14 @@ class MqttBroker:
                 await self.on_disconnect(sess.client_id, sess.username or None)
 
     @staticmethod
-    async def _read(reader: asyncio.StreamReader) -> tuple[int, int, bytes]:
-        h = await reader.readexactly(1)
+    async def _read(
+        reader: asyncio.StreamReader, timeout: float | None = None
+    ) -> tuple[int, int, bytes]:
+        h = await asyncio.wait_for(reader.readexactly(1), timeout)
+        return await asyncio.wait_for(MqttBroker._read_rest(reader, h), BODY_TIMEOUT)
+
+    @staticmethod
+    async def _read_rest(reader: asyncio.StreamReader, h: bytes) -> tuple[int, int, bytes]:
         typ, flags = h[0] >> 4, h[0] & 0x0F
         mult, rl = 1, 0
         while True:
@@ -243,6 +296,7 @@ class MqttBroker:
         ln = int.from_bytes(body[0:2], "big")
         p = 2 + ln
         flags = body[p + 1]
+        sess.keepalive = int.from_bytes(body[p + 2 : p + 4], "big")
         p += 4
         ln = int.from_bytes(body[p : p + 2], "big")
         sess.client_id = body[p + 2 : p + 2 + ln].decode(errors="replace")

@@ -221,6 +221,7 @@ in `certifi` liegen.
    lan_ip: "10.10.48.10"                 # IP des HA-Hosts (BindDomain + Upload-URLs)
    upload_host: ""                       # optional: Hostname statt lan_ip, z. B. eu.iot.dreame.tech
    device_ip: ""                         # optional: nur dieser Host darf sich als Roboter verbinden
+   allowed_clients: ""                   # empfohlen: nur diese IPs/Netze duerfen zugreifen
    mac: ""                               # optional, für die Integration
    broker_port: 19973
    api_port: 13267
@@ -245,6 +246,15 @@ in `certifi` liegen.
    Das verhindert, dass ein Testclient mit den Roboter-Zugangsdaten die
    echte Roboter-Session besetzt. Der Broker wirft außerdem bei gleicher
    Client-ID die alte Session aktiv raus (MQTT-Takeover).
+
+   `allowed_clients` begrenzt, wer Broker, API und Karten-Upload nutzen darf.
+   Der lokale Server kann Zugangsdaten nicht prüfen: Solange das Feld leer ist,
+   kann **jeder Rechner im LAN** dem Roboter Befehle senden, auch wenn
+   `device_ip` gesetzt ist. Erlaubt sind IPs und Netze, getrennt durch Komma oder
+   Leerzeichen; `device_ip` gilt automatisch mit. Ohne Tasshack-Integration
+   (Modus A und C) genügt die IP des Roboters. Für Modus B zusätzlich die Adresse
+   eintragen, mit der Home Assistant ankommt. Steht sie nicht im Feld, nennt das
+   Log sie in der Zeile „abgewiesen (nicht in allowed_clients)“.
 
 4. **Starten** → Logs beobachten:
    ```
@@ -372,6 +382,7 @@ GET  /api/state
 POST /api/command   {"action":"start"}
 POST /api/command   {"set":"SUCTION_LEVEL","value":"turbo"}
 POST /api/command   {"method":"get_properties","params":[{"did":"…","siid":3,"piid":1}]}
+GET  /health                 (200, solange der Broker läuft; für den Watchdog)
 PUT  /upload/<name>          (für den Roboter, HTTPS auf 8443)
 ```
 
@@ -403,7 +414,8 @@ werden muss.
 
 | Symptom | Ursache / Lösung |
 |---|---|
-| Add-on startet nicht | Port 19973 belegt (z. B. alter Testbroker) → Prozess stoppen, Add-on neu starten |
+| Add-on beendet sich sofort | „MQTT-Broker kann Port 19973 nicht oeffnen“ im Log: Der Port ist belegt, z. B. durch eine zweite Instanz des Add-ons → diese stoppen, Add-on neu starten |
+| „abgewiesen (nicht in allowed_clients)“ im Log | Die genannte Adresse fehlt in `allowed_clients` → eintragen, falls sie zugreifen soll |
 | Roboter verbindet nicht | DNS-Rewrite prüfen (`dig`), Port 19973 in der Firewall, `lan_ip` korrekt |
 | „Roboter verbunden" von falscher IP | Ein Testclient nutzt `device_<did>`; `device_ip` auf die echte Roboter-IP setzen und den Testclient stoppen. Der Broker wirft die alte Session bei gleicher Client-ID raus |
 | `TLS handshake failed` im Log | falsches Zertifikat in `app/certs/` (muss die Dreame-Kette sein) |
@@ -551,6 +563,7 @@ discovery_prefix: "homeassistant"
 lan_ip: "192.168.1.10"                # HA host IP reachable by the robot
 upload_host: ""                       # optional: e.g. eu.iot.dreame.tech instead of lan_ip
 device_ip: ""                         # optional: only this robot IP may use device_<did>
+allowed_clients: ""                   # recommended: only these IPs/networks may connect
 mac: ""                               # optional
 broker_port: 19973
 api_port: 13267
@@ -571,6 +584,12 @@ Notes:
 - `device_ip` is optional. Leave it empty unless you need to lock the robot
   session to one IP. The broker also performs an MQTT session takeover when the
   same client ID reconnects.
+- `allowed_clients` limits who may use the broker, the API and the map upload.
+  While it is empty, **any machine in the LAN** can send commands to the robot,
+  even with `device_ip` set. List IPs or networks separated by commas or spaces;
+  `device_ip` is included automatically. In modes A and C the robot's IP is
+  enough. Mode B also needs the address Home Assistant connects from; the log
+  names it in the line "abgewiesen (nicht in allowed_clients)".
 - `device_did`/`device_uid` can stay empty. Set them if auto-detection is not
   desired.
 - `mqtt_host` stays empty for Mode B. Set it only for the optional Mode A.
@@ -794,7 +813,8 @@ and optional local 30 fps LinkVisual/MediaMTX streaming.
 
 ### 10. Security
 
-- The broker accepts any authentication. Run it only in a trusted LAN/VLAN.
+- The broker accepts any authentication. Set `allowed_clients` and run it only in
+  a trusted LAN/VLAN.
 - Never expose ports `19973`, `13267`, `8443` or `8099` to the internet.
 - `dreame_local/app/certs/server.key` is a key extracted from the Dreame app.
   Keep it private and never publish it in a public repository.

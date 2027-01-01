@@ -13,6 +13,7 @@ panel_icon: mdi:robot-vacuum
 panel_title: Dreame Local
 ingress: true
 ingress_port: 8099
+watchdog: http://[HOST]:[PORT:8099]/health
 map:
   - share:rw
 ports:
@@ -46,6 +47,7 @@ options:
   lan_ip: ""
   upload_host: ""
   device_ip: ""
+  allowed_clients: ""
   mac: ""
   broker_port: 19973
   web_port: 8099
@@ -85,6 +87,7 @@ schema:
   lan_ip: str
   upload_host: str
   device_ip: str
+  allowed_clients: str?
   mac: str
   broker_port: port
   web_port: port

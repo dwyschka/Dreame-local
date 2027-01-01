@@ -110,6 +110,7 @@ discovery_prefix: "homeassistant"
 lan_ip: "10.10.48.10"          # IP des HA-Hosts (BindDomain + Karten-URLs)
 upload_host: ""                # optional: Hostname statt lan_ip, z. B. eu.iot.dreame.tech
 device_ip: ""                  # optional: nur dieser Host darf sich als Roboter verbinden
+allowed_clients: ""            # empfohlen: nur diese IPs/Netze duerfen zugreifen
 broker_port: 19973
 api_port: 13267
 web_port: 8099
