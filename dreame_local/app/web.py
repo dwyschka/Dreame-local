@@ -463,8 +463,10 @@ class Web:
         clients_fn=None,
         version: str = "",
         opts: dict[str, Any] | None = None,
+        health_fn=None,
     ) -> None:
         self.dev = device
+        self.health_fn = health_fn
         self.clients_fn = clients_fn
         self.version = version
         self.port = port
@@ -479,6 +481,7 @@ class Web:
         self.app.add_routes(
             [
                 web.get("/", self.index),
+                web.get("/health", self.health),
                 web.get("/api/state", self.state),
                 web.get("/api/uploads", self.uploads),
                 web.get("/api/diagnostics", self.diagnostics),
@@ -504,6 +507,11 @@ class Web:
 
     async def index(self, request: web.Request) -> web.Response:
         return web.Response(text=i18n.render(PAGE, self.language), content_type="text/html")
+
+    async def health(self, request: web.Request) -> web.Response:
+        """Fuer den Supervisor-Watchdog: laeuft der Broker? (nicht: ist der Roboter da)"""
+        ok = self.health_fn is None or bool(self.health_fn())
+        return web.json_response({"ok": ok}, status=200 if ok else 503)
 
     async def state(self, request: web.Request) -> web.Response:
         snap = self.dev.snapshot()

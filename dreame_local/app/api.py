@@ -19,6 +19,7 @@ from urllib.parse import quote
 from aiohttp import web
 
 import events
+from access import ClientFilter
 from device import Device
 from maps import active_map, live_map
 from paths import safe_path
@@ -93,6 +94,14 @@ async def api_log_middleware(request: web.Request, handler):
     return response
 
 
+@web.middleware
+async def access_middleware(request: web.Request, handler):
+    """Die API fuehrt Kommandos aus und akzeptiert jede Anmeldung."""
+    if not request.app["access"].check(request.remote, "Dreame-API"):
+        raise web.HTTPForbidden(text="nicht in allowed_clients")
+    return await handler(request)
+
+
 class DreameApi:
     def __init__(
         self,
@@ -103,6 +112,7 @@ class DreameApi:
         data_dir: Path,
         public_host: str = "",
         mac: str = "",
+        access: ClientFilter | None = None,
     ) -> None:
         self.dev = device
         self.port = port
@@ -111,7 +121,8 @@ class DreameApi:
         self.data_dir = data_dir
         self.public_host = public_host
         self.mac = mac
-        self.app = web.Application(client_max_size=64 * 1024 * 1024, middlewares=[api_log_middleware])
+        self.app = web.Application(client_max_size=64 * 1024 * 1024, middlewares=[access_middleware, api_log_middleware])
+        self.app["access"] = access or ClientFilter()
         self.app["logfile"] = str(data_dir / "api.log")
         self.app.add_routes(
             [

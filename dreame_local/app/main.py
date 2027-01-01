@@ -16,10 +16,12 @@ import sys
 import tarfile
 import zlib
 from pathlib import Path
+from typing import Awaitable
 
 import aiohttp
 from aiohttp import web
 
+from access import ClientFilter
 from api import DreameApi
 from camera import handle_obstacle_upload
 from certutil import ensure_api_cert, export_ca, resolve_material
@@ -34,6 +36,18 @@ from web import Web
 HERE = Path(__file__).resolve().parent
 OPTIONS = Path(os.environ.get("OPTIONS_FILE", "/data/options.json"))
 VERSION = "0.11.0"
+
+# Nach jeder Fahrt laedt der Roboter einige MB Diagnose-Log hoch:
+# ali_dreame/<Jahr>/<Monat>/<Tag>/<uid>/<Datei>
+ROBOT_LOGS = "ali_dreame/20[0-9][0-9]/[01][0-9]/[0-3][0-9]/**/*"
+KEEP_ROBOT_LOGS = 10
+
+
+def prune_robot_logs(root: Path) -> None:
+    """Nur die neuesten Diagnose-Logs behalten; Karten liegen ausserhalb der Datumsordner."""
+    logs = [p for p in root.glob(ROBOT_LOGS) if p.is_file() and p.suffix != ".part"]
+    for path in sorted(logs, key=lambda p: p.stat().st_mtime)[:-KEEP_ROBOT_LOGS]:
+        path.unlink(missing_ok=True)
 
 
 def load_options() -> dict:
@@ -59,6 +73,7 @@ def load_options() -> dict:
         "lan_ip",
         "upload_host",
         "device_ip",
+        "allowed_clients",
         "broker_port",
         "web_port",
         "upload_port",
@@ -96,7 +111,7 @@ def load_options() -> dict:
 
 async def upload_server(
     device: Device, port: int, cert: str, key: str, data_dir: Path, lan_ip: str = "",
-    http_port: int = 0, on_upload=None,
+    http_port: int = 0, on_upload=None, access: ClientFilter | None = None,
 ) -> None:
     """HTTPS-/HTTP-Endpunkt, an den der Roboter Karten/Logs hochlaedt."""
     ulog = logging.getLogger("upload")
@@ -142,6 +157,8 @@ async def upload_server(
             return web.Response(
                 text="ok", headers={"Allow": "PUT, POST, GET, HEAD, OPTIONS"}
             )
+        if access is not None and not access.check(request.remote, "Upload"):
+            raise web.HTTPForbidden(text="nicht in allowed_clients")
         target = root / name
         target.parent.mkdir(parents=True, exist_ok=True)
         size = 0
@@ -155,6 +172,7 @@ async def upload_server(
             size = handle_obstacle_upload(device, target, name)
         ulog.info("Upload gespeichert: %s (%d Bytes)", target, size)
         events.add("upload", name=name, size=size)
+        prune_robot_logs(root)
         if on_upload:
             try:
                 on_upload(name)
@@ -300,6 +318,32 @@ async def upload_server(
                 )
 
     asyncio.create_task(_selftest(), name="upload-selftest")
+
+
+async def run_services(critical: Awaitable[None], optional: dict[str, Awaitable[None]]) -> int:
+    """Dienste starten; endet der kritische, endet das Add-on mit Fehlercode.
+
+    Fehler der uebrigen Dienste stehen im Log, der Roboter bleibt bedienbar.
+    """
+    log = logging.getLogger("main")
+
+    async def logged(name: str, service: Awaitable[None]) -> None:
+        try:
+            await service
+        except Exception:
+            log.exception("Dienst %s ausgefallen", name)
+
+    tasks = [asyncio.create_task(logged(n, s), name=n) for n, s in optional.items()]
+    try:
+        await critical
+        log.error("MQTT-Broker beendet, Add-on wird gestoppt")
+    except Exception:
+        log.exception("MQTT-Broker ausgefallen, Add-on wird gestoppt")
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return 1
 
 
 async def amain() -> int:
@@ -455,6 +499,7 @@ async def amain() -> int:
         log.info("Roboter getrennt: %s", client_id)
         await device.set_online(False)
 
+    access = ClientFilter(opts.get("allowed_clients") or "", opts.get("device_ip") or "")
     broker = MqttBroker(
         broker_port,
         cert,
@@ -464,7 +509,17 @@ async def amain() -> int:
         on_disconnect=on_disconnect,
         device_ip=str(opts.get("device_ip") or ""),
         transform=map_transform,
+        access=access,
     )
+    # Ohne Broker ist das Add-on nutzlos: beenden statt scheinbar weiterzulaufen
+    try:
+        await broker.listen()
+    except OSError as exc:
+        log.error(
+            "MQTT-Broker kann Port %d nicht oeffnen (%s). Laeuft eine zweite Instanz "
+            "des Add-ons? Add-on wird beendet.", broker_port, exc,
+        )
+        return 1
 
     loop = asyncio.get_running_loop()
     ha: HaBridge | ValetudoBridge | None = None
@@ -482,7 +537,8 @@ async def amain() -> int:
         device.listeners.append(_on_state)
         ha.start()
 
-    web_ui = Web(device, web_port, data_dir, clients_fn=broker.clients, version=VERSION, opts=opts)
+    web_ui = Web(device, web_port, data_dir, clients_fn=broker.clients, version=VERSION, opts=opts,
+                 health_fn=lambda: broker.listening)
     api = DreameApi(
         device,
         api_port,
@@ -491,6 +547,7 @@ async def amain() -> int:
         data_dir,
         public_host=lan_ip,
         mac=str(opts.get("mac") or ""),
+        access=access,
     )
 
     def _on_upload(_name: str) -> None:
@@ -501,7 +558,7 @@ async def amain() -> int:
         try:
             await upload_server(
                 device, upload_port, cert, key, data_dir, lan_ip=lan_ip,
-                http_port=upload_http_port, on_upload=_on_upload,
+                http_port=upload_http_port, on_upload=_on_upload, access=access,
             )
         except OSError as exc:
             log.warning("HTTPS-Upload auf :%d nicht verfügbar (%s) – Karten-Uploads bleiben aus", upload_port, exc)
@@ -512,12 +569,6 @@ async def amain() -> int:
         except OSError as exc:
             log.warning("Dreame-API auf :%d nicht verfügbar (%s)", api_port, exc)
 
-    tasks = [
-        asyncio.create_task(broker.start(), name="broker"),
-        asyncio.create_task(web_ui.start(), name="web"),
-        asyncio.create_task(safe_upload(), name="upload"),
-        asyncio.create_task(safe_api(), name="api"),
-    ]
     if upload_base:
         log.info("Upload-Basis: %s (Presigned-URLs mit index + OSS-Query)", upload_base)
     else:
@@ -527,6 +578,12 @@ async def amain() -> int:
         )
     if opts.get("device_ip"):
         log.info("Roboter-IP-Filter: device_* nur von %s", opts["device_ip"])
+    if access.active:
+        log.info("Zugriff nur von: %s", ", ".join(map(str, access.networks)) or "(niemand)")
+    else:
+        log.warning(
+            "allowed_clients ist leer: jeder Rechner im Netz kann dem Roboter Befehle senden"
+        )
     log.info("Dreame Local Cloud v%s", VERSION)
     log.info(
         "Bereit: Broker :%d, API :%d, Web :%d, Upload :%d, Discovery %s, Auto-DID=%s",
@@ -538,13 +595,13 @@ async def amain() -> int:
         did == "unknown",
     )
     try:
-        await asyncio.gather(*tasks, return_exceptions=True)
-    except asyncio.CancelledError:  # pragma: no cover
-        pass
+        return await run_services(
+            broker.start(),
+            {"web": web_ui.start(), "upload": safe_upload(), "api": safe_api()},
+        )
     finally:
         if ha:
             ha.stop()
-    return 0
 
 
 if __name__ == "__main__":
