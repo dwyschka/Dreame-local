@@ -13,13 +13,14 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import paho.mqtt.client as mqtt
 
 import events
-from device import Device, HA_STATE, STATE_NAMES
+from device import CommandRejected, Device, HA_STATE, STATE_NAMES, rejected_code
 from maps import HEADER, decode_frame, trim_path
 from valetudo_map import MapGeometry, build_valetudo_map, load_active_map_with_saved
 
@@ -225,6 +226,7 @@ class ValetudoBridge:
         self._last_base_tr: str = ""
         self._last_status: str = ""
         self._announced: set[str] = set()
+        self._command: tuple[str, str] = ("", "")
 
     # ------------------------------------------------------------------ setup
     def start(self) -> None:
@@ -312,10 +314,14 @@ class ValetudoBridge:
 
     def _dispatch(self, topic: str, payload: str) -> None:
         try:
+            # _schedule() ordnet das Ergebnis diesem Kommando zu
+            self._command = (topic.removeprefix(self.base + "/").removesuffix("/set"), payload[:200])
             if not self.handle_command(topic, payload):
                 log.warning("Valetudo-Kommando nicht erkannt: %s = %s", topic, payload[:200])
-        except Exception:
+                self._report_command(self._command, "rejected", "Unbekanntes Kommando oder ungueltiger Wert")
+        except Exception as exc:
             log.exception("Valetudo-Kommando fehlgeschlagen")
+            self._report_command(self._command, "failed", str(exc))
 
     def _run_in_loop(self, fn, *args) -> None:
         """paho ruft aus seinem eigenen Thread: Zustand und Timer gehoeren dem Eventloop."""
@@ -330,17 +336,33 @@ class ValetudoBridge:
 
     def _schedule(self, coro) -> None:
         if self.loop is not None:
-            asyncio.run_coroutine_threadsafe(self._guarded(coro), self.loop)
+            asyncio.run_coroutine_threadsafe(self._guarded(coro, self._command), self.loop)
         else:  # pragma: no cover - nur ohne Eventloop
-            asyncio.run(self._guarded(coro))
+            asyncio.run(self._guarded(coro, self._command))
 
-    @staticmethod
-    async def _guarded(coro) -> None:
-        """Fehler (Roboter offline, keine Antwort) ins Log statt sie zu verschlucken."""
+    async def _guarded(self, coro, command: tuple[str, str]) -> None:
+        """Ergebnis melden: angenommen, abgelehnt oder nicht ausgefuehrt."""
         try:
-            await coro
+            code = rejected_code(await coro)
+            if code is not None:
+                raise CommandRejected(f"Roboter lehnt den Befehl ab (Code {code})")
         except Exception as exc:
-            log.warning("Valetudo-Kommando nicht ausgefuehrt: %s", exc)
+            log.warning("Valetudo-Kommando nicht ausgefuehrt: %s: %s", command[0], exc)
+            rejected = isinstance(exc, (CommandRejected, ValueError))
+            self._report_command(command, "rejected" if rejected else "failed", str(exc))
+        else:
+            self._report_command(command, "ok", None)
+
+    def _report_command(self, command: tuple[str, str], result: str, error: str | None) -> None:
+        if not (self.client and self.connected):
+            return
+        self.client.publish(f"{self.base}/LastCommand", json.dumps({
+            "result": result,
+            "command": command[0],
+            "value": command[1],
+            "error": error,
+            "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }, ensure_ascii=False), retain=True)
 
     # ---------------------------------------------------------------- commands
     def handle_command(self, topic: str, payload: str) -> bool:
@@ -483,18 +505,16 @@ class ValetudoBridge:
 
         return False
 
-    async def _clean_segments(self, raw_payload: str) -> None:
+    async def _clean_segments(self, raw_payload: str) -> Any:
         try:
             body = json.loads(raw_payload)
         except ValueError:
-            log.warning("Ungueltiges Segment-JSON: %s", raw_payload[:200])
-            return
+            raise ValueError("Ungueltiges Segment-JSON") from None
         if not isinstance(body, dict):
-            return
+            raise ValueError("Segmentreinigung erwartet ein JSON-Objekt")
         raw_ids = body.get("segment_ids")
         if not isinstance(raw_ids, list) or not raw_ids:
-            log.warning("Segmentreinigung ohne segment_ids ignoriert")
-            return
+            raise ValueError("Segmentreinigung ohne segment_ids")
         ids: list[int] = []
         for item in raw_ids:
             try:
@@ -504,7 +524,7 @@ class ValetudoBridge:
             if rid > 0 and rid not in ids:
                 ids.append(rid)
         if not ids:
-            return
+            raise ValueError("Segmentreinigung ohne gueltige segment_ids")
         iterations = _clamp_iterations(body.get("iterations"))
         custom_order = bool(body.get("customOrder"))
         fan_value = self.dev.get("SUCTION_LEVEL")
@@ -528,23 +548,21 @@ class ValetudoBridge:
         await self.dev.ensure_saved_map()
         res = await self.dev.send("action", params, timeout=20)
         events.add("valetudo_segment_clean", ids=ids, iterations=iterations, result=res)
+        return res
 
-    async def _clean_zones(self, raw_payload: str) -> None:
+    async def _clean_zones(self, raw_payload: str) -> Any:
         try:
             body = json.loads(raw_payload)
         except ValueError:
-            log.warning("Ungueltiges Zonen-JSON: %s", raw_payload[:200])
-            return
+            raise ValueError("Ungueltiges Zonen-JSON") from None
         if not isinstance(body, dict):
-            return
+            raise ValueError("Zonenreinigung erwartet ein JSON-Objekt")
         zones = body.get("zones")
         if not isinstance(zones, list) or not zones:
-            log.warning("Zonenreinigung ohne zones ignoriert")
-            return
+            raise ValueError("Zonenreinigung ohne zones")
         geom = self._ensure_geometry()
         if geom is None:
-            log.warning("Zonenreinigung nicht moeglich: noch keine Karte geladen")
-            return
+            raise RuntimeError("Zonenreinigung nicht moeglich: noch keine Karte geladen")
         iterations = _clamp_iterations(body.get("iterations"))
         areas: list[list[int]] = []
         for zone in zones:
@@ -559,7 +577,7 @@ class ValetudoBridge:
             for _ in range(iterations):
                 areas.append(list(box))
         if not areas:
-            return
+            raise ValueError("Zonenreinigung ohne gueltige Zone")
         params = {
             "did": self.dev.did,
             "siid": 4,
@@ -574,6 +592,7 @@ class ValetudoBridge:
         await self.dev.ensure_saved_map()
         res = await self.dev.send("action", params, timeout=20)
         events.add("valetudo_zone_clean", areas=areas, iterations=iterations, result=res)
+        return res
 
     # --------------------------------------------------------------- discovery
     def _device_block(self) -> dict[str, Any]:
@@ -592,8 +611,11 @@ class ValetudoBridge:
         payload.setdefault("default_entity_id", f"{component}.{obj_id}")
         payload.setdefault("device", self._device_block())
         payload.setdefault("availability_topic", f"{self.base}/$state")
-        payload.setdefault("payload_available", "ready")
-        payload.setdefault("payload_not_available", "lost")
+        if payload["availability_topic"] is None:
+            del payload["availability_topic"]
+        else:
+            payload.setdefault("payload_available", "ready")
+            payload.setdefault("payload_not_available", "lost")
         self.client.publish(
             f"{self.discovery}/{component}/{uid}/{obj_id}/config",
             json.dumps(payload, ensure_ascii=False),
@@ -655,6 +677,25 @@ class ValetudoBridge:
                 self._announce_entity(component, suffix, payload)
             self.client.publish(topic, value, retain=True)
 
+    def _publish_last_cleaning(self) -> None:
+        """Letzter abgeschlossener Lauf; ohne Meldung des Roboters kein Sensor."""
+        run = next(iter(self.dev.history.runs()), None)
+        if run is None:
+            return
+        topic = f"{self.base}/LastCleaning"
+        if "last_cleaning" not in self._announced:
+            self._announced.add("last_cleaning")
+            self._announce_entity("sensor", "last_cleaning", {
+                "name": "Last cleaning",
+                "state_topic": topic,
+                "value_template": "{{ value_json.start }}",
+                "json_attributes_topic": topic,
+                "device_class": "timestamp",
+                "icon": "mdi:history",
+            })
+        start = datetime.fromtimestamp(run["start"], timezone.utc).isoformat()
+        self.client.publish(topic, json.dumps({**run, "start": start}), retain=True)
+
     def _discovery(self) -> None:
         assert self.client
         self._announced.clear()
@@ -701,6 +742,24 @@ class ValetudoBridge:
                 "value_template": "{{ value_json | length }}",
                 "json_attributes_topic": f"{self.base}/MapData/segments",
                 "icon": "mdi:vector-selection",
+            },
+        )
+
+        # Gibt es in Valetudo nicht: Ergebnis des letzten MQTT-Kommandos
+        cfg(
+            "sensor",
+            "last_command",
+            {
+                "name": "Last command",
+                "state_topic": f"{self.base}/LastCommand",
+                "value_template": "{{ value_json.result }}",
+                "json_attributes_topic": f"{self.base}/LastCommand",
+                "device_class": "enum",
+                "options": ["ok", "rejected", "failed"],
+                "entity_category": "diagnostic",
+                "icon": "mdi:message-alert-outline",
+                # Auch lesbar, wenn das Kommando scheiterte, weil der Roboter weg ist
+                "availability_topic": None,
             },
         )
 
@@ -908,6 +967,7 @@ class ValetudoBridge:
             c.publish(f"{self.base}/KeyLockConfigurationCapability/enabled", "ON" if lock else "OFF", retain=True)
 
         self._publish_optional()
+        self._publish_last_cleaning()
 
         if cleaned_area is not None:
             c.publish(f"{self.base}/CurrentStatisticsCapability/area", str(int(round(float(cleaned_area) * 10000))), retain=True)
